@@ -13,7 +13,8 @@ OpenAI-compatible `/v1` surface, so a chat UI such as LibreChat can drive the
 same loop (ADR-0027, ADR-0028; no approvals there).
 See [`docs/milestones.md`](docs/milestones.md) for milestone evidence,
 [`docs/showcase-v0.7.md`](docs/showcase-v0.7.md) for the browser demo, and
-[`docs/librechat.md`](docs/librechat.md) for the chat-UI wiring.
+[`docs/librechat.md`](docs/librechat.md) for the chat-UI wiring. The
+service surface is specified in [`docs/CONTRACT.md`](docs/CONTRACT.md).
 
 ![the demo: tools, a guarded refund run, and the event trail it wrote](docs/demo.gif)
 
