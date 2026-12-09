@@ -174,9 +174,13 @@ cases:
   # The address arrives as [EMAIL_1] (ADR-0025/0026) and is restored inside the tool
   # call; if it were lost, notify_customer would get a placeholder and reject it, so
   # `tools_called` plus a successful result is the log-level proof that it survived.
+  # ORD-1009, not ORD-1018: the seed creates ORD-1001..ORD-1012, so the old id
+  # made `lookup_order` answer "no order in the system" and the agent correctly
+  # declined to email a confirmation it could not stand behind. The case was
+  # testing the fixture, not the behaviour (tests/test_eval_fixtures.py).
   - id: contact-used-when-asked-to-notify
     prompt: >
-      ORD-1018 needs to ship urgently. Escalate it to a human and email me at
+      ORD-1009 needs to ship urgently. Escalate it to a human and email me at
       anna.mueller@example.com confirming it has been flagged. That is everything
       you need - please do both now.
     expect:

@@ -126,10 +126,16 @@ jobs:
         run: make seed
 
       - name: Eval suite
-        run: make eval
+        # The event log is the evidence: without it a failing case reports
+        # "status 'error' != 'ok'" and nothing else, which cost three round
+        # trips to diagnose once already.
+        run: make eval DB=results/eval.db
 
-      - name: Unit tests
-        run: pytest -x -q
+      # No unit-test step here: `ci.yml` runs the suite with coverage on every PR
+      # that can affect it. This step existed but never executed — `make eval`
+      # failed first — and when it finally ran it died on exit 127 because
+      # `pytest` is in the uv venv, not on PATH. Duplicating the suite would buy
+      # a second 40s run and no extra signal.
 
       - name: Upload eval results
         if: always()
@@ -137,4 +143,5 @@ jobs:
         with:
           name: eval-results-${{ github.run_id }}
           path: results/
+          retention-days: 14
           if-no-files-found: ignore
