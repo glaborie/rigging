@@ -30,8 +30,9 @@ DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 class OpenRouterSpan01Lite:
     """Ask choice questions of Span-01 Lite through OpenRouter's SystemOne API.
 
-    The key defaults to ``OPENROUTER_API_KEY`` and the base URL to OpenRouter
-    production; both can be supplied directly for isolated deployments/tests.
+    The key is ``OPENROUTER_API_KEY`` or, failing that, the ``openrouter``
+    credential profile's key — one credential, two names. The base URL defaults
+    to OpenRouter production; both can be supplied directly for tests.
     """
 
     name = "respan/span-01-lite:free"
@@ -47,9 +48,12 @@ class OpenRouterSpan01Lite:
     ) -> None:
         config = Settings()
         self.base_url = (base_url or DEFAULT_OPENROUTER_BASE_URL).rstrip("/")
-        self.api_key = api_key or config.openrouter_api_key
+        self.api_key = api_key or config.openrouter_key
         if not self.api_key:
-            raise ValueError("set OPENROUTER_API_KEY to use respan/span-01-lite:free")
+            raise ValueError(
+                "set OPENROUTER_API_KEY (or RIGGING_PROFILE_OPENROUTER_API_KEY) "
+                "to use respan/span-01-lite:free"
+            )
         self._owns_client = client is None
         self._client = client or httpx.Client(timeout=timeout)
         self.endpoint = f"{self.base_url}/systemone"

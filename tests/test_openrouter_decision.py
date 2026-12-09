@@ -74,7 +74,21 @@ def test_openrouter_fans_choice_out_to_noul_and_renormalises() -> None:
     client.close()
 
 
+def _isolate_from_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests are about environment variables, not about the developer's .env.
+
+    Now that a profile key counts for the decision model, a real `.env` in the
+    working tree would silently satisfy (or override) every assertion here.
+    """
+    import rigging.decide.openrouter as module
+
+    real = module.Settings
+    monkeypatch.setattr(module, "Settings", lambda: real(_env_file=None))
+    monkeypatch.delenv("RIGGING_PROFILE_OPENROUTER_API_KEY", raising=False)
+
+
 def test_openrouter_reads_key_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_from_dotenv(monkeypatch)
     monkeypatch.setenv("OPENROUTER_API_KEY", "key-from-env")
     model = OpenRouterSpan01Lite()
     assert model.api_key == "key-from-env"
@@ -83,6 +97,7 @@ def test_openrouter_reads_key_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_openrouter_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_from_dotenv(monkeypatch)
     monkeypatch.setenv("OPENROUTER_API_KEY", "")
     with pytest.raises(ValueError, match="OPENROUTER_API_KEY"):
         OpenRouterSpan01Lite()
