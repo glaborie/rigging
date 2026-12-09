@@ -12,10 +12,12 @@ Nothing here decides an approval: the loop's `ApprovalPolicy` is still the gate,
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from rigging.cancel import LogCancellation
 from rigging.events import EventLog
 from rigging.loop import run_agent
 from rigging.manifest import AgentSpec
@@ -49,20 +51,29 @@ class WebApproval:
     name = "web"
 
     def __init__(self, run_id: str, pending: dict[str, _Pending], lock: threading.Lock,
-                 timeout: float = APPROVAL_TIMEOUT_S) -> None:
+                 timeout: float = APPROVAL_TIMEOUT_S, cancel: Any = None) -> None:
         self._run_id = run_id
         self._pending = pending
         self._lock = lock
         self._timeout = timeout
+        # Polled, not waited on: a stop request must be able to end this wait
+        # without the page answering anything (ADR-0030).
+        self._cancel = cancel
 
     def request(self, call: ToolCall, tool: Any, reason: str) -> tuple[bool, str]:
         slot = _Pending(tool=call.name, reason=reason, arguments=dict(call.arguments))
         with self._lock:
             self._pending[self._run_id] = slot
         try:
-            if not slot.answered.wait(self._timeout):
-                return False, f"no answer from the page in {int(self._timeout)}s"
-            return slot.approved, slot.note
+            deadline = time.monotonic() + self._timeout
+            while True:
+                remaining = max(0.0, deadline - time.monotonic())
+                if slot.answered.wait(min(0.25, remaining)):
+                    return slot.approved, slot.note
+                if self._cancel is not None and self._cancel.is_set():
+                    return False, "stopped: the run was cancelled"
+                if time.monotonic() >= deadline:
+                    return False, f"no answer from the page in {int(self._timeout)}s"
         finally:
             with self._lock:
                 self._pending.pop(self._run_id, None)
@@ -133,7 +144,8 @@ class ChatRunner:
                 raise LookupError(approval_id)
             return resume_run(self.spec, str(match["run_id"]), approved=approved,
                               approver=approver, note=note, log=log,
-                              client=self._client_factory(), registry=self._registry)
+                              client=self._client_factory(), registry=self._registry,
+                              cancel=LogCancellation(log, str(match["run_id"])))
         finally:
             log.close()
 
@@ -145,13 +157,15 @@ class ChatRunner:
             # Rebuilt from the log, not kept in the process: a restart loses no
             # conversation, and a second tab sees the same history (ADR-0023).
             history = log.session_messages(session_id)
-            approval = (WebApproval(run_id, self._pending, self._lock, self._timeout)
+            cancel = LogCancellation(log, run_id)
+            approval = (WebApproval(run_id, self._pending, self._lock, self._timeout,
+                                    cancel=cancel)
                         if self.approvals == "page" else None)
             run_agent(
                 self.spec, prompt, log=log, session_id=session_id, run_id=run_id,
                 history=history, client=self._client_factory(),
                 registry=self._registry,
-                approval=approval,
+                approval=approval, cancel=cancel,
             )
         except Exception as exc:  # a dead thread must not leave a run "running"
             log.append(run_id, "error", {"error": f"{type(exc).__name__}: {exc}"})

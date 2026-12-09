@@ -1,7 +1,10 @@
 # rigging service contract
 
-**Status:** normative · **Version:** 1.0 · **Applies to:** the FastAPI surface in
+**Status:** normative · **Version:** 1.1 · **Applies to:** the FastAPI surface in
 `rigging/service/` as shipped in v0.8.0
+
+*1.1 adds cancellation (§3.1, §3.2, §4.2, C13–C16; ADR-0030). Everything else is
+unchanged, so a 1.0 client keeps working.*
 
 This document is the contract between the harness service and *any* client: the
 bundled page, an external chat UI over `/v1`, a script, or a future SPA. It
@@ -81,17 +84,21 @@ session 1 ──< run 1 ──< run_events (seq 1..n)
 ### 3.1 Run status machine
 
 ```
-            ┌───────────────────────────────┐
-            │                               │
- start ──> running ──> ok                  │
-              │  ├──> error                 │
-              ├──> denied ────────────────┤
-              ├──> budget_exhausted        │
+ start ──> running ──> ok
+              ├──> error
+              ├──> denied
+              ├──> budget_exhausted
+              ├──> cancelled                 (stop honoured at a step boundary)
               └──> pending_approval ──> running   (resume, ADR-0029)
+                                          └──> cancelled   (stop while parked)
+
+ start ──> running ──(cancel_requested)──> cancelled   (stop honoured at a step boundary)
 ```
 
 `pending_approval` is a **parked** state: the process may exit and the run stays
-parked. Only `ok`, `error`, `denied` and `budget_exhausted` are terminal.
+parked. `ok`, `error`, `denied`, `budget_exhausted` and `cancelled` are terminal.
+A stop recorded while a run is parked wins over a later approval: the resume is
+refused and the tool never runs (§4.2).
 
 ### 3.2 Event types (closed set for v1; unknown types are ignored)
 
@@ -99,9 +106,13 @@ parked. Only `ok`, `error`, `denied` and `budget_exhausted` are terminal.
 run_started        input_received     guardrail_verdict   budget_check
 model_request      model_response     tool_call           tool_batch
 approval_requested approval_pending   approval_verdict    run_resumed
-tool_result        escalation         output_verdict      gateway_error
-sse_malformed      error              run_finished        eval_verdict
+cancel_requested   tool_result        escalation          output_verdict
+gateway_error      sse_malformed       error               run_finished
+eval_verdict
 ```
+
+`cancel_requested` is written once, with `{reason, by}`, and never twice for the
+same run.
 
 `run_finished` MAY appear more than once: a resumed run closes its first run
 segment and its continuation. A client MUST treat the last `run_finished` for a
@@ -173,6 +184,26 @@ POST /api/approvals/{approval_id}         # deferred channel
 → 200 {"run_id": "...", "status": "ok", "approved": true, "output": "..."}
 → 409 {"detail": "no approval is waiting for this id"}
 ```
+
+```http
+POST /api/runs/{run_id}/cancel            # a request, not a kill
+{"reason": "optional, <=200", "by": "optional label, <=120"}   # body optional
+→ 202 {"run_id": "...", "status": "cancelling"}
+→ 404 {"detail": "no such run"}
+→ 409 {"detail": "run ... is 'ok'; there is nothing to stop"}
+```
+
+- Mounted only when the service can run agents (`GET /api/config.chat`). A
+  read-only view has no loop to stop and does not pretend otherwise.
+- **`202` means accepted, not stopped.** The loop honours the request at its next
+  step boundary: after the model call in flight, or after the tool call in
+  flight. A client MUST poll or stream until `run_finished` with
+  `status: "cancelled"` — the 202 is not an outcome.
+- Idempotent while the run is live: a second POST returns `202` and writes
+  nothing. A terminal run returns `409`; cancelling the past is not on offer.
+- A parked run (`pending_approval`) can be cancelled; a later
+  `POST /api/approvals/{id}` resume then ends `cancelled` without executing the
+  tool.
 
 The deferred POST **runs the continuation inside the request**. It can be slow,
 it consumes budget, and it returns the run's final output. Clients MUST apply a
@@ -331,6 +362,10 @@ green contract.
 | C10 | `/api/config.chat == false` means no composer and both POST routes absent. |
 | C11 | `/v1/chat/completions` never blocks on an approval; consequential calls are denied, not executed. |
 | C12 | No payload contains unredacted PII; the redaction happens before the append, not in the read path. |
+| C13 | `cancel_requested` is written at most once per run, and never for a terminal run. |
+| C14 | A cancelled run executes no tool call that had not already started; no `tool_result` is written for a skipped call. |
+| C15 | A stop recorded while the run is `pending_approval` makes the later approval resume `cancelled`, with no `approval_verdict` and no `tool_result`. |
+| C16 | A cancelled run still closes: one `run_finished` with `status: "cancelled"`, and the run row agrees with it. |
 
 ---
 
@@ -338,10 +373,13 @@ green contract.
 
 Stated so nobody builds against them:
 
-- **No cancellation.** There is no endpoint to stop a run. A client's only lever
-  is to stop listening. Planned shape: `POST /api/runs/{id}/cancel` → 202,
-  loop observes a flag between steps, terminal `run_finished` with
-  `status: "cancelled"`.
+- **No interruption inside a step.** A stop lands at the next boundary; a model
+  call or tool call already in flight completes. There is no partial-tool
+  rollback and no way to abort a streaming completion mid-token.
+- **No cascade to child runs.** A subagent runs inside its parent's tool call;
+  the stop is honoured when that call returns.
+- **A cancelled run is still charged.** Usage and cost up to the stop are real
+  and appear in the run row and in `run_finished`.
 - **No idempotency key** on writes. Retrying a POST is unsafe by design.
 - **No pagination on events.** A run's event list is returned whole. Fine at
   hundreds of events; wrong at tens of thousands.

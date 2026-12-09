@@ -476,7 +476,8 @@ def run_agent(spec: AgentSpec, prompt: str, *, registry: Registry | None = None,
               approval: Any = None, prices: PriceTable | None = None,
               history: list[Message] | None = None,
               parent_run_id: str | None = None, depth: int = 0,
-              run_id: str | None = None) -> RunResult:
+              run_id: str | None = None,
+              cancel: Any = None) -> RunResult:
     agent = assemble(spec, registry=registry, client=client, prices=prices,
                      session_id=session_id)
     if approval is not None:
@@ -536,7 +537,7 @@ def run_agent(spec: AgentSpec, prompt: str, *, registry: Registry | None = None,
         return _drive(agent=agent, spec=spec, log=log, run_id=run_id, ctx=ctx,
                       messages=messages, usage=usage, started=started, first_step=1,
                       stream=stream, root=root, used_tools=used_tools,
-                      finish=_finish, close_and=_close_and)
+                      finish=_finish, close_and=_close_and, cancel=cancel)
     except _Suspended as suspended:
         return _close_and(_pending_result(log, run_id, suspended.pending))
 
@@ -546,7 +547,8 @@ def _drive(*, agent: Assembled, spec: AgentSpec, log: EventLog, run_id: str,
            first_step: int, stream: Callable[[ModelDelta], None] | None,
            root: dict[str, Any], used_tools: set[str],
            finish: Callable[..., None],
-           close_and: Callable[[RunResult], RunResult]) -> RunResult:
+           close_and: Callable[[RunResult], RunResult],
+           cancel: Any = None) -> RunResult:
     """The step engine: model, tools, budgets, final answer (ADR-0029).
 
     Shared by `run_agent` (first_step=1) and `resume_run` (the step after the
@@ -559,8 +561,15 @@ def _drive(*, agent: Assembled, spec: AgentSpec, log: EventLog, run_id: str,
     last: ModelResponse | None = None
     exhausted: str | None = None
     step = first_step - 1
+    cancelled_at: int | None = None
 
     for step in range(first_step, spec.limits.max_steps + 1):
+        # A stop request is honoured between steps, never inside one: a tool call
+        # that has started finishes, so the log never claims a side effect that
+        # did not happen and never loses one that did (ADR-0030).
+        if _stop_requested(cancel):
+            cancelled_at = step
+            break
         reason = _check_budget(spec, usage, started, agent.prices)
         log.append(run_id, "budget_check", {"step": step, "usage": usage.model_dump(), "blocked": reason})
         if reason:
@@ -630,6 +639,12 @@ def _drive(*, agent: Assembled, spec: AgentSpec, log: EventLog, run_id: str,
         if not response.tool_calls:
             break
 
+        # The model finished thinking and asked for side effects: a stop that
+        # arrived during that call still wins, because nothing has run yet.
+        if _stop_requested(cancel):
+            cancelled_at = step
+            break
+
         # A batch is more than one call in one model response. Record the mode
         # either way, so an eval can tell a parallel batch from a serial one
         # (ADR-0022); a single call is not a batch.
@@ -646,9 +661,20 @@ def _drive(*, agent: Assembled, spec: AgentSpec, log: EventLog, run_id: str,
         else:
             for call in response.tool_calls:
                 messages.append(_execute_call(call, tools, agent, log, run_id, ctx))
+                if _stop_requested(cancel):
+                    cancelled_at = step
+                    break
+        if cancelled_at is not None:
+            break
 
     else:
         exhausted = "max_steps"
+
+    if cancelled_at is not None:
+        return _finish_cancelled(agent, log, run_id, finish, close_and,
+                                 step=cancelled_at,
+                                 output=(last.message.content if last else ""),
+                                 usage=usage)
 
     # ---- final answer
     if exhausted:
@@ -709,6 +735,37 @@ def _check_budget(spec: AgentSpec, usage: Usage, started: float, prices: PriceTa
         if cost is not None and cost > limits.max_cost_usd:
             return "max_cost_usd"
     return None
+
+
+def _stop_requested(cancel: Any) -> bool:
+    """True when the caller asked this run to stop (ADR-0030).
+
+    Duck-typed on purpose: the loop must not depend on the service, and a test
+    can pass a plain flag. `None` means nobody is listening.
+    """
+    return cancel is not None and bool(cancel.is_set())
+
+
+def _cancel_reason(log: EventLog, run_id: str) -> str:
+    event = log.cancel_event(run_id) or {}
+    return str(event.get("reason") or "stop requested")
+
+
+def _finish_cancelled(agent: Assembled, log: EventLog, run_id: str,
+                      finish: Callable[..., None],
+                      close_and: Callable[[RunResult], RunResult], *,
+                      step: int, output: str, usage: Usage) -> RunResult:
+    """End a stopped run: the partial answer is kept, nothing further runs.
+
+    `on_output` does not run here on purpose. With streaming the text has already
+    reached the client, so a transform would rewrite something the user has read.
+    The root span and `run_finished` still close, so exporters and run-level
+    backends see the same exit as every other status (ADR-0030).
+    """
+    finish("cancelled", reason=_cancel_reason(log, run_id), step=step)
+    return close_and(RunResult(run_id=run_id, status="cancelled", output=output,
+                               usage=usage, steps=step,
+                               cost_usd=agent.prices.cost(agent.spec.model, usage)))
 
 
 def _streaming_call(agent: Assembled, request: ModelRequest, log: EventLog, run_id: str,
@@ -963,7 +1020,8 @@ def resume_run(spec: AgentSpec, run_id: str, *, approved: bool, approver: str,
                note: str = "", registry: Registry | None = None, client: Any = None,
                log: EventLog | None = None,
                stream: Callable[[ModelDelta], None] | None = None,
-               prices: PriceTable | None = None) -> RunResult:
+               prices: PriceTable | None = None,
+               cancel: Any = None) -> RunResult:
     """Answer a pending approval and continue the run from the log (ADR-0029).
 
     The decision is recorded once (`EventLog.decide_approval`), then the loop is
@@ -987,6 +1045,17 @@ def resume_run(spec: AgentSpec, run_id: str, *, approved: bool, approver: str,
         pending = log.pending_approval(run_id)
         if pending is None:
             raise RiggingError(f"run {run_id!r} has no unanswered approval")
+
+        if log.cancel_requested(run_id):
+            # The stop was recorded while the run was parked. Answering the
+            # approval now would execute a side effect the caller already
+            # withdrew, so the run ends here and the tool never runs (ADR-0030).
+            log.append(run_id, "run_finished",
+                       {"status": "cancelled",
+                        "reason": "stop requested before the approval was answered"})
+            log.finish_run(run_id, "cancelled")
+            return RunResult(run_id=run_id, status="cancelled",
+                             usage=log.usage(run_id), steps=_model_steps(log, run_id))
 
         arguments = pending.get("arguments") or {}
         digest = pending.get("arguments_sha256")
@@ -1018,14 +1087,15 @@ def resume_run(spec: AgentSpec, run_id: str, *, approved: bool, approver: str,
     })
     return _continue_run(spec, run_id, session_id, pending, approved=approved,
                          approver=approver, note=note, registry=registry, client=client,
-                         log=log, owns_log=created_log, stream=stream, prices=prices)
+                         log=log, owns_log=created_log, stream=stream, prices=prices,
+                         cancel=cancel)
 
 
 def _continue_run(spec: AgentSpec, run_id: str, session_id: str, pending: dict[str, Any], *,
                   approved: bool, approver: str, note: str, registry: Registry | None,
                   client: Any, log: EventLog, owns_log: bool,
                   stream: Callable[[ModelDelta], None] | None,
-                  prices: PriceTable | None) -> RunResult:
+                  prices: PriceTable | None, cancel: Any = None) -> RunResult:
     agent = assemble(spec, registry=registry, client=client, prices=prices,
                      session_id=session_id)
     ctx = RunContext(session_id=session_id, run_id=run_id)
@@ -1059,6 +1129,13 @@ def _continue_run(spec: AgentSpec, run_id: str, session_id: str, pending: dict[s
         **_trace_name(),
     })
 
+    if _stop_requested(cancel):
+        # The approval was answered, but a stop arrived while the run was parked:
+        # the approved side effect must not run now (ADR-0030).
+        return _finish_cancelled(agent, log, run_id, finish, close_and,
+                                 step=_model_steps(log, run_id), output="",
+                                 usage=log.usage(run_id))
+
     try:
         messages.extend(_resume_calls(pending, agent, log, run_id, ctx,
                                       approved=approved, note=note))
@@ -1070,7 +1147,7 @@ def _continue_run(spec: AgentSpec, run_id: str, session_id: str, pending: dict[s
                       messages=messages, usage=log.usage(run_id),
                       started=time.perf_counter(), first_step=_model_steps(log, run_id) + 1,
                       stream=stream, root=root, used_tools=used_tools,
-                      finish=finish, close_and=close_and)
+                      finish=finish, close_and=close_and, cancel=cancel)
     except _Suspended as suspended:
         return close_and(_pending_result(log, run_id, suspended.pending))
 

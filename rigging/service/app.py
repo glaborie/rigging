@@ -26,7 +26,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 from pydantic import BaseModel, Field
 
 from rigging.errors import RiggingError
-from rigging.events import project_approvals, project_escalations
+from rigging.events import EventLog, project_approvals, project_escalations
 from rigging.service.chat import ChatRunner
 from rigging.service.openai_api import (
     PUBLIC_MESSAGES,
@@ -331,6 +331,13 @@ class ApprovalDecision(BaseModel):
     note: str = Field(default="", max_length=500)
 
 
+class CancelRequest(BaseModel):
+    """Why a run was stopped. Both fields are labels; neither is an identity."""
+
+    reason: str = Field(default="", max_length=200)
+    by: str = Field(default="", max_length=120)
+
+
 def create_app(
     db: str | Path,
     *,
@@ -477,6 +484,35 @@ def create_app(
             return {"run_id": result.run_id, "status": result.status,
                     "approved": body.approve, "output": result.output}
 
+        @app.post("/api/runs/{run_id}/cancel", dependencies=guard, status_code=202)
+        def cancel_run(run_id: str, body: CancelRequest | None = None) -> dict[str, Any]:
+            """Ask a run to stop at its next step boundary (ADR-0030).
+
+            `202`, not `200`: the loop finishes the step it is in, so the run is
+            usually still `running` when this returns. A run that already ended
+            is a conflict — cancelling it would be a claim about the past.
+            """
+            row = run(db, run_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="no such run")
+            if row["status"] not in ("running", "pending_approval"):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"run {run_id} is {row['status']!r}; there is nothing to stop",
+                )
+            with closing(EventLog(db)) as log:
+                accepted = log.request_cancel(
+                    run_id,
+                    reason=(body.reason if body else ""),
+                    by=((body.by.strip() if body else "") or "service"),
+                )
+            if not accepted:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"run {run_id} ended before it could be stopped",
+                )
+            return {"run_id": run_id, "status": "cancelling"}
+
     if bridge is not None:
 
         @app.get("/v1/models", dependencies=guard)
@@ -592,6 +628,11 @@ INDEX_HTML = r"""<!doctype html>
   #new { margin: 8px; padding: 7px 10px; background: var(--panel); color: var(--ink);
          border: 1px solid var(--line); border-radius: 6px; cursor: pointer; font: inherit; }
   #new:hover { border-color: var(--dim); }
+  .stop { margin-left: auto; padding: 3px 9px; background: transparent; color: var(--bad);
+          border: 1px solid var(--bad); border-radius: 6px; font: inherit;
+          font-size: 12px; cursor: pointer; }
+  .stop:hover { background: var(--bad); color: var(--bg); }
+  .stop[disabled] { opacity: .5; cursor: default; }
   #runs { overflow: auto; padding: 0 8px 8px; flex: 1; }
   #escalations { overflow: auto; padding: 0 8px 8px; flex: 1; }
   #runs[hidden], #escalations[hidden] { display: none; }
@@ -1293,6 +1334,12 @@ function renderAll() {
       case 'run_resumed':
         nodes.push(resumedNote(p));
         break;
+      case 'cancel_requested': {
+        const why = p.reason ? ` · ${esc(p.reason)}` : '';
+        nodes.push(el('div', 'note',
+          `stop requested${why} — the loop ends at its next step`));
+        break;
+      }
       case 'escalation': {
         const facts = p.facts && Object.keys(p.facts).length
           ? ` · facts ${JSON.stringify(p.facts)}` : '';
@@ -1332,6 +1379,28 @@ function renderMeta(run) {
   box.addEventListener('change', () => { showRaw = box.checked; renderAll(); });
   toggle.append(box, el('span', '', 'raw events'));
   metaEl.appendChild(toggle);
+
+  // A stop is a request, not a kill: the loop ends at its next step boundary and
+  // the current tool call still finishes, so the button says so on hover
+  // (ADR-0030, docs/CONTRACT.md §4.2).
+  if (config.chat && (run.status === 'running' || run.status === 'pending_approval')) {
+    const stop = el('button', 'stop', 'stop');
+    stop.type = 'button';
+    stop.title = 'Stop at the next step boundary; the call in flight finishes first';
+    stop.addEventListener('click', async () => {
+      stop.disabled = true;
+      stop.textContent = 'stopping…';
+      try {
+        const res = await api(`/api/runs/${run.run_id}/cancel`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: 'stopped in the web view' }),
+        });
+        if (!res.ok) stop.textContent = res.status === 409 ? 'already ended' : 'could not stop';
+      } catch { stop.textContent = 'could not stop'; }
+    });
+    metaEl.appendChild(stop);
+  }
 }
 
 // The session is the conversation: opening a turn shows the turns before it.

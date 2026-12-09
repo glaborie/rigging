@@ -175,7 +175,8 @@ class PendingApproval(BaseModel):
 
 class RunResult(BaseModel):
     run_id: str
-    status: Literal["ok", "budget_exhausted", "denied", "error", "pending_approval"]
+    status: Literal["ok", "budget_exhausted", "denied", "error", "pending_approval",
+                    "cancelled"]
     output: str = ""
     handoff: Handoff | None = None
     usage: Usage = Field(default_factory=Usage)
