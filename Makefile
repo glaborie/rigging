@@ -182,7 +182,7 @@ demo: ## run the canonical b2b-support agent (needs the seeded demo.db: make see
 	  $(EXPORT_ARGS) $(if $(filter 1,$(APPROVE)),--yes,)
 
 eval: ## run the b2b-support eval suite: make eval [SUITE=...] [EXPORT=langfuse] [PROFILE=ollama]
-	uv run harness eval $(or $(SUITE),examples/b2b-support/eval.yaml) $(if $(MODEL),--model $(MODEL),) $(EXPORT_ARGS) $(if $(PROFILE),--profile $(PROFILE),)
+	uv run harness eval $(or $(SUITE),examples/b2b-support/eval.yaml) $(if $(MODEL),--model $(MODEL),) $(EXPORT_ARGS) $(if $(PROFILE),--profile $(PROFILE),) $(if $(DB),--db $(DB),)
 
 bench: ## models x repeats into results/<utc>/ (langfuse by default): make bench [MODELS="a b" REPEATS=5]
 	uv run python scripts/bench.py $(or $(SUITE),examples/b2b-support/eval.yaml) \
