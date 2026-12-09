@@ -11,20 +11,25 @@ decision model, exporters) is a small protocol with swappable implementations.
 The project is a portfolio piece: **the code, the ADRs and the demo are the
 deliverable, and a reviewer's first five minutes matter as much as the tests.**
 
-Current state: v0.8.0 released (2026-11-05). The loop,
+Current state: v0.9.0 released (2026-12-09). The loop,
 client, registry, event log, manifest, guardrails, retriever, Laya decision model,
 MCP tools, OTel/Langfuse + MLflow exporters, eval CLI, web view with bearer auth
 (read-only, or chat with in-page approvals when `--manifest` is passed), the
 opt-in OpenAI-compatible `/v1` surface for LibreChat (`--openai-api`, ADR-0028),
-subagents and opt-in parallel tool execution are implemented and tested (374
-offline tests plus two browser tests; ruff + `mypy --strict` clean). All four
+subagents, opt-in parallel tool execution and run cancellation are implemented
+and tested (394 tests, two of them driving a browser; ruff + `mypy --strict`
+clean). All four
 exit-criteria demos verified live.
 
-Post-v0.8 (unreleased): an approval can now outlive its run (ADR-0029).
+Post-v0.8, shipped in v0.9.0: an approval can outlive its run (ADR-0029).
 `approval.policy: deferred` parks a side-effecting call as `pending_approval` with
 the tool **not executed**; `resume_run`, `harness approve` and
 `POST /api/approvals/{id}` answer it from the log, and the run continues without
-replaying prior tools. `harness approvals` lists what is waiting.
+replaying prior tools. `harness approvals` lists what is waiting. Cancellation appends `cancel_requested`
+the same way: `POST /api/runs/{id}/cancel` (202 accepted, 404 unknown, 409
+terminal), `harness cancel`, the page's stop button. The loop honours it at the
+next step boundary, so a tool already in flight finishes, and a stop recorded
+before an approval arrives still wins (ADR-0030).
 
 ## Hard rules (violating these fails review)
 

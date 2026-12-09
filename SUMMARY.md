@@ -4,7 +4,7 @@
 
 A **modular agent harness** — a Python library plus CLI (`harness`) and an optional FastAPI web view — built around one claim: *every layer of an agent harness should be a swappable protocol, resolved by name from a YAML manifest.*
 
-It deliberately does **not** own a layer (unlike LangGraph, CrewAI, etc.). It supplies the protocols, a registry, a replayable event log, approval gates, guardrails, retrieval, tracing and an eval harness, and lets you assemble an agent out of them. It is explicitly a portfolio piece (v0.8.0, 2026-11-05): ~8,800 lines of Python, 28 ADRs, 379 tests collected (374 offline), ruff + `mypy --strict` clean.
+It deliberately does **not** own a layer (unlike LangGraph, CrewAI, etc.). It supplies the protocols, a registry, a replayable event log, approval gates, guardrails, retrieval, tracing and an eval harness, and lets you assemble an agent out of them. It is explicitly a portfolio piece (v0.9.0, 2026-12-09): ~9,800 lines of Python, 30 ADRs, 394 tests collected, ruff + `mypy --strict` clean.
 
 ## Architecture
 

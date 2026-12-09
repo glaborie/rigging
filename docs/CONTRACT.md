@@ -1,7 +1,7 @@
 # rigging service contract
 
 **Status:** normative · **Version:** 1.1 · **Applies to:** the FastAPI surface in
-`rigging/service/` as shipped in v0.8.0
+`rigging/service/` as shipped in v0.9.0
 
 *1.1 adds cancellation (§3.1, §3.2, §4.2, C13–C16; ADR-0030). Everything else is
 unchanged, so a 1.0 client keeps working.*

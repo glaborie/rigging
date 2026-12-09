@@ -11,8 +11,10 @@ the README recording and the read-only web widget; v0.6 delivered subagents, the
 MLflow exporter, service auth and opt-in parallel tool execution; v0.7.0 made
 the web view drivable: chat and in-page approvals, opt-in and token-gated
 (ADR-0023). v0.8.0 adds the red-team suite, sealed PII at rest (ADR-0027) and the
-opt-in OpenAI-compatible `/v1` surface for LibreChat (ADR-0028). 374 offline
-tests plus two browser tests; ruff + `mypy --strict` clean. The demos are
+opt-in OpenAI-compatible `/v1` surface for LibreChat (ADR-0028); v0.9.0 makes a
+run stoppable (ADR-0030) and makes the eval gate able to fail for the right
+reason. 394 tests, two of which drive a headless browser; ruff + `mypy --strict`
+clean. The demos are
 [`showcase-v0.7.md`](showcase-v0.7.md) (browser) and
 [`showcase-v0.6.md`](showcase-v0.6.md) (four commands).
 
@@ -330,6 +332,67 @@ deterministic assertion on the run and a model grader on the reply.
       remains the surface that shows an approval as a decision;
       [`librechat.md`](librechat.md) has the wiring and the four ways it fails.
 
+## v0.9 — a run you can stop
+
+v0.8 stopped a *misbehaving* agent. This milestone stops a *running* one, and
+repairs the gate that decides whether anything is green.
+
+- [x] **Cancellation is an event, not a flag (ADR-0030).**
+      `POST /api/runs/{id}/cancel` answers 202 `{"status": "cancelling"}` for a live
+      run, 404 for an unknown one and 409 for a terminal one, and appends
+      `cancel_requested`; `harness cancel <run_id> [--reason] [--as]` does the same
+      from a terminal; the run header grew a **stop** button. A flag inside
+      `ChatRunner` would have been the obvious implementation and would have been
+      wrong the moment the service runs more than one worker — the POST lands in a
+      different process than the loop, is invisible to `harness runs`, and cannot
+      be replayed.
+- [x] **Honoured at three safe points, never inside a tool.** Top of a step, after
+      the model replies and before any side effect, and between calls of a serial
+      batch. A tool already in flight finishes: aborting mid-call risks a
+      half-applied refund and a log that lies about what happened.
+- [x] **A stop outranks a later approval.** Cancel recorded while the run is
+      `pending_approval` means the eventual `POST /api/approvals/{id}` ends
+      `cancelled` with no verdict and no `tool_result`. A run stopped mid-answer
+      keeps the partial reply — with streaming, the text is already in front of
+      the reader.
+- [x] **A concurrency bug the slice exposed, fixed rather than routed around.**
+      `EventLog._insert` cached `MAX(seq)` per run and re-read it only when the
+      cache was empty, so the cancel POST's thread and the loop's thread collided
+      into `UNIQUE constraint failed: run_events.run_id, run_events.seq`.
+      Cancellation is what made two writers to one run ordinary; the insert now
+      re-reads and retries.
+- [x] **Eight loop tests and the service tests**, the first of which is the one
+      that matters: a stop signalled between steps starts no further tool.
+- [x] **The eval gate can fail for the right reason.** The workflow carried no
+      credential and, worse, a profile without `_BASE_URL` fell back to
+      `http://localhost:20128/v1`, so every case reported `error`, `$0.0000`, in
+      three seconds — the same shape as a dead key. The job now declares
+      `RIGGING_PROFILE_OPENROUTER_BASE_URL` and a `preflight` gate proves the
+      gateway answers *and* that the manifest's model id is listed before any
+      money is spent.
+- [x] **Two eval cases were broken fixtures, not a broken agent.** A baseline
+      branch carrying only the workflow fix reproduced 16/18 with identical
+      details, which is what ruled the feature branch out. `ORD-1002` was pinned to
+      a date fifty days old under a "deliberately fresh" comment, so
+      `refund_window` correctly denied and the agent correctly escalated, forever;
+      `ORD-1018` was never in the seed (`ORD-1001..ORD-1012`). Both fixtures fixed,
+      and `tests/test_eval_fixtures.py` now fails the build when a fixture names an
+      order the seed does not create. 18/18, `$0.0178`, mean 6.7 s.
+- [x] **`make eval` keeps its run log.** `DB=` writes `results/eval.db` and the
+      workflow uploads it with `if: always()`, because diagnosing those two
+      failures cost three CI round-trips for want of a file.
+- [x] **One OpenRouter key, whichever name it arrives under.** `.env` had to carry
+      the same credential twice — `OPENROUTER_API_KEY` for the decision model,
+      `RIGGING_PROFILE_OPENROUTER_API_KEY` for the chat profile — and setting one
+      produced a gateway 401 indistinguishable from an expired key.
+      `Settings.profile()` now falls back to the provider's own field and
+      `Settings.openrouter_key` prefers the profile-scoped name, so either name
+      alone is enough and the two readers cannot disagree about precedence. The
+      decision model's tests isolate themselves from a developer's `.env`, which
+      they had silently been relying on not existing.
+
+---
+
 ## Backlog
 
 Unshipped work, grouped by area. Nothing here is promised for a version; each
@@ -350,25 +413,23 @@ item needs its ADR before code (standing rule 3).
       `test_approval_lifecycle.py`, the first of which asserts the side effect is
       absent at suspension. ADR-0029.
 
-- [ ] **Explicit run lifecycle and recovery contracts.** Timeouts, retries,
-      cancellation and process restarts are each handled *somewhere* today, and
-      nowhere are they stated as one contract. The client retries 429/5xx and
+- [ ] **Explicit run lifecycle and recovery contracts.** Timeouts, retries and
+      process restarts are each handled *somewhere* today, and nowhere are they
+      stated as one contract. The client retries 429/5xx and
       timeouts with capped exponential backoff and jitter (`max_retries=3`), the
       per-request timeout is `request_timeout_s`, limits carry a wall-clock
       budget, and a run ends `ok` / `denied` / `budget_exhausted` /
-      output-denied. Missing: a run **state machine** that says which timeout is
+      `cancelled` / output-denied. Missing: a run **state machine** that says which timeout is
       per request, per tool and per run; **retry semantics** that distinguish a
       retryable model call from a side-effecting tool call (a retried
       `refund_order` is a second refund, so retries must be off by default for
-      `side_effecting` tools and the ADR must say why); **cancellation** as a
-      first-class event with a defined safe point — today Ctrl-C kills the
-      process mid-tool and leaves a run in the log that merely stops; and
-      **restart** semantics that name the terminal state of an abandoned run and
-      guarantee the one thing that matters, that a restart never replays a side
-      effect. Tests: cancel signalled between steps starts no further tool;
-      a side-effecting tool is never auto-retried; an abandoned run reads
-      `abandoned` in `harness runs`, not `ok`. Cost: a durable run state column
-      plus migrations, and a cancellation channel threaded through the loop.
+      `side_effecting` tools and the ADR must say why); and **restart** semantics
+      that name the terminal state of an abandoned run and guarantee the one thing
+      that matters, that a restart never replays a side effect. Tests: a side-effecting tool is never auto-retried; an abandoned
+      run reads `abandoned` in `harness runs`, not `ok`. Cost: a durable run
+      state column plus migrations. Cancellation was the third part of this item
+      and shipped in v0.9 (ADR-0030); what remains here is the crash, not the
+      stop.
 
 ### Extensibility
 
