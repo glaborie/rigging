@@ -2,9 +2,16 @@
 
 A manifest names a `credential_profile`; the profile resolves to a base_url + key
 here. Switching gateways is therefore a config change, not a code change.
+
+One credential, one name: a provider's own variable (`OPENROUTER_API_KEY`) counts
+as that provider's profile key, and the profile key counts for the provider. Setting
+both is redundant, and setting only the "wrong" one used to fail with a 401 rather
+than a message.
 """
 
 from __future__ import annotations
+
+import os
 
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -107,8 +114,6 @@ class Settings(BaseSettings):
         naming `credential_profile: ollama` works with no shell exports. Precedence
         is pydantic-settings': real environment beats `.env`.
         """
-        import os
-
         upper = name.upper()
         extra = self.model_extra or {}
         prefix = f"profile_{name.lower()}_"
@@ -117,12 +122,32 @@ class Settings(BaseSettings):
             or extra.get(f"{prefix}base_url")
             or self.base_url
         )
+        # A provider's own key is the same credential under a shorter name:
+        # `OPENROUTER_API_KEY` feeds the decision model, and asking for
+        # `RIGGING_PROFILE_OPENROUTER_API_KEY` beside it meant setting one,
+        # watching the agent 401, and re-reading `.env` to find the other.
+        provider_key = getattr(self, f"{name.lower()}_api_key", "")
         key = (
             os.environ.get(f"RIGGING_PROFILE_{upper}_API_KEY")
             or extra.get(f"{prefix}api_key")
+            or provider_key
             or self.api_key
         )
         return Profile(base_url=str(base), api_key=str(key), label=name)
+
+    @property
+    def openrouter_key(self) -> str:
+        """One OpenRouter key, whichever name it arrived under (see `profile`).
+
+        The profile-scoped name wins, the same way it wins inside `profile()`, so
+        the two readers cannot disagree about precedence. Neither is allowed to
+        fall back to the default gateway's key: an empty answer here is what tells
+        the decision model to raise a message naming both variables.
+        """
+        explicit = os.environ.get("RIGGING_PROFILE_OPENROUTER_API_KEY") or (
+            (self.model_extra or {}).get("profile_openrouter_api_key")
+        )
+        return str(explicit or self.openrouter_api_key)
 
 
 settings = Settings()

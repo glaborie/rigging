@@ -139,7 +139,9 @@ uv run harness run examples/hello/agent.yaml "hello"   # needs a gateway (see be
 The harness is gateway-agnostic; `RIGGING_BASE_URL` decides. Defaults assume an
 OpenAI-compatible endpoint on `:20128` (OmniRoute, `make gateway`) or Ollama's own
 `/v1` on `:11434`. The canonical demo's model is `deepseek/deepseek-v4.1-flash`
-through the `openrouter` profile (needs `RIGGING_PROFILE_OPENROUTER_API_KEY`);
+through the `openrouter` profile (needs one OpenRouter key: either
+`RIGGING_PROFILE_OPENROUTER_API_KEY` or the shorter `OPENROUTER_API_KEY` — they
+resolve to each other);
 `qwen3:8b` with `PROFILE=ollama` is the fully local fallback. `beam:cloud` is no
 longer the default: it returns empty completions often enough that the loop has
 to fail the run (ADR-0016 amendment).

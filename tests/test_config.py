@@ -47,3 +47,40 @@ def test_unknown_profile_falls_back_to_the_default_gateway(tmp_path, monkeypatch
     profile = Settings(_env_file=str(env)).profile("nope")
     assert profile.base_url == "http://default:20128/v1"
     assert profile.api_key == "k"
+
+
+def _openrouter_clean(monkeypatch):
+    """Both names, plus whatever the developer's shell exports."""
+    for name in ("RIGGING_PROFILE_OPENROUTER_API_KEY", "OPENROUTER_API_KEY",
+                 "RIGGING_PROFILE_OPENROUTER_BASE_URL", "RIGGING_BASE_URL", "RIGGING_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_the_decision_key_also_serves_the_openrouter_profile(monkeypatch):
+    """One credential: `OPENROUTER_API_KEY` alone must reach the chat profile."""
+    _openrouter_clean(monkeypatch)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "one-key")
+    assert Settings(_env_file=None).profile("openrouter").api_key == "one-key"
+
+
+def test_the_profile_key_also_serves_the_decision_model(monkeypatch):
+    """...and the reverse: the profile key alone must reach the decision model."""
+    _openrouter_clean(monkeypatch)
+    monkeypatch.setenv("RIGGING_PROFILE_OPENROUTER_API_KEY", "one-key")
+    assert Settings(_env_file=None).openrouter_key == "one-key"
+
+
+def test_the_specific_name_wins_in_both_directions(monkeypatch):
+    """Two names set to different values must not resolve differently per reader."""
+    _openrouter_clean(monkeypatch)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "short")
+    monkeypatch.setenv("RIGGING_PROFILE_OPENROUTER_API_KEY", "specific")
+    settings = Settings(_env_file=None)
+    assert settings.profile("openrouter").api_key == "specific"
+    assert settings.openrouter_key == "specific"
+
+
+def test_neither_name_borrows_the_default_gateway_key(monkeypatch):
+    """An unset OpenRouter credential must stay unset, not become `not-needed`."""
+    _openrouter_clean(monkeypatch)
+    assert Settings(_env_file=None).openrouter_key == ""
