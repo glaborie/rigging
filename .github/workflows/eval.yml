@@ -2,14 +2,15 @@ name: eval-gate
 
 # The golden suite asserts on tool calls, so it needs a real model: the demo
 # manifest pins `credential_profile: openrouter` and every case makes a
-# completion. Without OPENROUTER_API_KEY the suite cannot run at all — before the
-# preflight below it produced 18 identical `status: error` failures, each blaming
-# a model that was never reached, and taught nobody anything.
+# completion.
 #
-# So: the preflight always runs, cheaply, and the eval job runs only when the key
-# exists. A missing key is a repository setting, not a code defect, and it is
-# reported as a skipped job with a warning annotation and a summary — visible,
-# not silent. A present key means the gate is real and a failing case is red.
+# Two things have to be true for that to work, and the workflow used to supply
+# only one of them. `Settings.profile()` falls back to `RIGGING_BASE_URL` (which
+# defaults to http://localhost:20128/v1, the local OmniRoute) when a profile has
+# no `_BASE_URL`. With just the key configured, every case dialled localhost on a
+# GitHub runner, failed in ~3s, spent $0.0000 and reported `status: error` — 18
+# times, with nothing pointing at the cause. So: the base URL is explicit here,
+# and the preflight proves the pair works before the suite spends a cent.
 
 permissions:
   contents: read
@@ -36,6 +37,7 @@ on:
   workflow_dispatch:
 
 env:
+  RIGGING_PROFILE_OPENROUTER_BASE_URL: https://openrouter.ai/api/v1
   RIGGING_PROFILE_OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 
 concurrency:
@@ -46,34 +48,60 @@ jobs:
   preflight:
     runs-on: ubuntu-latest
     outputs:
-      have_key: ${{ steps.key.outputs.have_key }}
+      have_key: ${{ steps.credentials.outputs.have_key }}
     steps:
-      - id: key
+      - uses: actions/checkout@v4
+
+      - id: credentials
         name: Model credentials
         run: |
-          if [ -n "${RIGGING_PROFILE_OPENROUTER_API_KEY}" ]; then
-            echo "have_key=true" >> "$GITHUB_OUTPUT"
-            echo "OPENROUTER_API_KEY is configured; the golden suite will run."
+          set -u
+          if [ -z "${RIGGING_PROFILE_OPENROUTER_API_KEY}" ]; then
+            echo "have_key=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### eval-gate skipped: no model credentials"
+              echo ""
+              echo "\`OPENROUTER_API_KEY\` is not set for this repository, and"
+              echo "\`examples/b2b-support/agent.yaml\` pins \`credential_profile: openrouter\`."
+              echo "Every case would fail at its first completion with \`status: error\`."
+              echo ""
+              echo "Enable the gate with:"
+              echo ""
+              echo '```'
+              echo "gh secret set OPENROUTER_API_KEY"
+              echo '```'
+              echo ""
+              echo "A fork PR never receives repository secrets, so this is the normal"
+              echo "state for outside contributions."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=eval-gate skipped::OPENROUTER_API_KEY is not configured; the golden suite did not run."
             exit 0
           fi
-          echo "have_key=false" >> "$GITHUB_OUTPUT"
-          {
-            echo "### eval-gate skipped: no model credentials"
-            echo ""
-            echo "\`OPENROUTER_API_KEY\` is not set for this repository, and"
-            echo "\`examples/b2b-support/agent.yaml\` pins \`credential_profile: openrouter\`."
-            echo "Every case would fail at its first completion with \`status: error\`."
-            echo ""
-            echo "Enable the gate with:"
-            echo ""
-            echo "```"
-            echo "gh secret set OPENROUTER_API_KEY"
-            echo "```"
-            echo ""
-            echo "A fork PR never receives repository secrets, so this is the normal"
-            echo "state for outside contributions."
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "::warning title=eval-gate skipped::OPENROUTER_API_KEY is not configured; the golden suite did not run."
+
+          # A key that cannot reach its gateway is the same defect one layer
+          # deeper: prove the pair now, once, instead of 18 times in the suite.
+          rm -f /tmp/models.json
+          code=$(curl -sS -o /tmp/models.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${RIGGING_PROFILE_OPENROUTER_API_KEY}" \
+            "${RIGGING_PROFILE_OPENROUTER_BASE_URL}/models")
+          code=${code:-000}
+          if [ "${code}" != "200" ]; then
+            echo "::error title=eval-gate cannot reach the gateway::HTTP ${code} from ${RIGGING_PROFILE_OPENROUTER_BASE_URL}/models — check OPENROUTER_API_KEY, or unset it to skip the gate. Body: $(head -c 200 /tmp/models.json 2>/dev/null | tr '\n' ' ')"
+            exit 1
+          fi
+
+          # The manifest names the model; a typo there is another silent 18-failure
+          # run. Check the id is in the catalogue before running anything. One
+          # line of Python on purpose: a multi-line string would end the YAML
+          # block scalar the moment it started in column 0.
+          model=$(grep -m1 '^model:' examples/b2b-support/agent.yaml | awk '{print $2}')
+          if ! python3 -c 'import json,sys; ids={m.get("id") for m in json.load(open("/tmp/models.json")).get("data",[])}; sys.exit(0 if sys.argv[1] in ids else 1)' "${model}"; then
+            echo "::error title=eval-gate model not in the catalogue::'${model}' is not offered by ${RIGGING_PROFILE_OPENROUTER_BASE_URL}. Set a model the gateway lists, or fix examples/b2b-support/agent.yaml."
+            exit 1
+          fi
+
+          echo "have_key=true" >> "$GITHUB_OUTPUT"
+          echo "Gateway reachable, ${model} present in the catalogue."
 
   eval:
     needs: preflight
