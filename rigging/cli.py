@@ -94,6 +94,14 @@ def _parser() -> argparse.ArgumentParser:
                          help="override the manifest exporters")
     approve.add_argument("--json", action="store_true")
 
+    cancel = sub.add_parser("cancel", help="stop a run at its next step boundary")
+    cancel.add_argument("run_id", help="r_... from `harness runs`")
+    cancel.add_argument("--db", default=None, help="SQLite path (default: $RIGGING_DB_PATH)")
+    cancel.add_argument("--reason", default="", help="recorded in the cancel event")
+    cancel.add_argument("--as", dest="by", default="cli",
+                        help="label recorded in the event (not an identity)")
+    cancel.add_argument("--json", action="store_true")
+
     ev = sub.add_parser("eval", help="run an eval suite over event-log predicates")
     ev.add_argument("suite", help="path to suite.yaml")
     ev.add_argument("--db", default=None)
@@ -411,6 +419,25 @@ def cmd_approve(args: argparse.Namespace) -> int:
     return 0 if result.status in ("ok", "pending_approval") else 1
 
 
+def cmd_cancel(args: argparse.Namespace) -> int:
+    """Record a stop request; the loop honours it between steps (ADR-0030)."""
+    with EventLog(args.db or settings.db_path) as log:
+        row = log.get_run(args.run_id)
+        if row is None:
+            print(f"no such run {args.run_id!r}", file=sys.stderr)
+            return 1
+        accepted = log.request_cancel(args.run_id, reason=args.reason, by=args.by)
+    if not accepted:
+        print(f"run {args.run_id} is {row['status']!r}; there is nothing to stop",
+              file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"run_id": args.run_id, "status": "cancelling"}))
+    else:
+        print(f"cancelling {args.run_id} — the loop stops at its next step boundary")
+    return 0
+
+
 def cmd_pii(args: argparse.Namespace) -> int:
     return cmd_pii_open(args)
 
@@ -604,6 +631,7 @@ HANDLERS = {
     "escalations": cmd_escalations,
     "approvals": cmd_approvals,
     "approve": cmd_approve,
+    "cancel": cmd_cancel,
     "chat": cmd_chat,
     "index": cmd_index,
     "eval": cmd_eval,

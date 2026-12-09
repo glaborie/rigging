@@ -30,6 +30,7 @@ EventType = Literal[
     "approval_pending",
     "approval_verdict",
     "run_resumed",
+    "cancel_requested",
     "tool_result",
     "escalation",
     "output_verdict",
@@ -201,32 +202,83 @@ class EventLog:
         self._db.commit()
         return seq
 
-    def _insert(self, run_id: str, type_: EventType | str, payload: dict[str, Any],
+    def _max_seq(self, run_id: str) -> int:
+        row = self._db.execute(
+            "SELECT COALESCE(MAX(seq), 0) FROM run_events WHERE run_id=?", (run_id,)
+        ).fetchone()
+        return int(row[0])
+
+    def _insert(self, run_id: str, type_: str, payload: dict[str, Any],
                 *, span_id: str | None = None, parent_run_id: str | None = None) -> int:
-        """Append without committing, so a caller can hold one transaction."""
-        # The in-memory cursor is per instance, and a run can be written by more
-        # than one: the web view names a run, then its worker thread opens its own
-        # log. Fall back to the log itself before appending a duplicate seq.
-        seq = self._seq.get(run_id)
-        if seq is None:
-            row = self._db.execute(
-                "SELECT COALESCE(MAX(seq), 0) FROM run_events WHERE run_id=?", (run_id,)
-            ).fetchone()
-            seq = int(row[0])
-        seq += 1
-        self._seq[run_id] = seq
-        self._db.execute(
-            "INSERT INTO run_events(run_id, seq, ts, type, payload, span_id, parent_run_id)"
-            " VALUES (?,?,?,?,?,?,?)",
-            (run_id, seq, time.time(), type_, json.dumps(redact_event(payload), default=str),
-             span_id, parent_run_id),
-        )
-        return seq
+        """Append without committing, so a caller can hold one transaction.
+
+        The in-memory cursor is per instance, and a run can be written by more
+        than one: the web view names a run, then its worker thread opens its own
+        log, and a cancel POST writes through a third. Deriving the next seq from
+        the log on every retry is what keeps two writers from colliding — the
+        cache only saves the query when nobody else has appended in between.
+        """
+        for attempt in range(3):
+            seq = (self._seq.get(run_id, 0) or self._max_seq(run_id)) + 1
+            try:
+                self._db.execute(
+                    "INSERT INTO run_events(run_id, seq, ts, type, payload, span_id,"
+                    " parent_run_id) VALUES (?,?,?,?,?,?,?)",
+                    (run_id, seq, time.time(), type_,
+                     json.dumps(redact_event(payload), default=str), span_id, parent_run_id),
+                )
+            except sqlite3.IntegrityError:
+                # Someone else took this seq between our cache and the insert.
+                if attempt == 2:
+                    raise
+                self._seq.pop(run_id, None)
+                continue
+            self._seq[run_id] = seq
+            return seq
+        raise AssertionError("unreachable")
 
     def finish_run(self, run_id: str, status: str) -> None:
         self._db.execute("UPDATE runs SET finished_at=?, status=? WHERE run_id=?",
                          (time.time(), status, run_id))
         self._db.commit()
+
+    def request_cancel(self, run_id: str, *, reason: str = "", by: str = "") -> bool:
+        """Record a stop request once, for a run that has not ended (ADR-0030).
+
+        Idempotent by design: two clicks write one event, and the second is
+        accepted rather than reported as an error — asking twice to stop
+        something still running has one sensible answer. A terminal run returns
+        `False`: the log cannot cancel the past.
+        """
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._db.execute("SELECT status FROM runs WHERE run_id=?",
+                                   (run_id,)).fetchone()
+            if row is None or row["status"] not in ("running", "pending_approval"):
+                self._db.execute("ROLLBACK")
+                return False
+            if self.cancel_event(run_id) is not None:
+                self._db.execute("ROLLBACK")
+                return True
+            self._insert(run_id, "cancel_requested", {"reason": reason, "by": by})
+            self._db.commit()
+        except Exception:
+            self._db.rollback()
+            raise
+        return True
+
+    def cancel_requested(self, run_id: str) -> bool:
+        """True once anyone asked this run to stop (ADR-0030)."""
+        return self.cancel_event(run_id) is not None
+
+    def cancel_event(self, run_id: str) -> dict[str, Any] | None:
+        """The payload of the single stop request for a run, if there is one."""
+        row = self._db.execute(
+            "SELECT payload FROM run_events WHERE run_id=? AND type='cancel_requested'"
+            " LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        return json.loads(row["payload"]) if row else None
 
     # ------------------------------------------------------------------ reads
 

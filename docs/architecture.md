@@ -78,7 +78,7 @@ for step in range(limits.max_steps):
         messages += tool message
 # budget exhausted
 final = client.complete(request, tools=[])      one last call, tools disabled
-return RunResult(status="ok"|"budget_exhausted", partial transcript)
+return RunResult(status="ok"|"budget_exhausted"|"cancelled", partial transcript)
 ```
 
 Three invariants fall out of this and are enforced by tests:
@@ -101,7 +101,9 @@ parallel one. `RunResult.pending` carries the id a human answers with.
 
 `resume_run(spec, run_id, approved=..., approver=...)` rejects an unknown run, a
 subagent, a run that is not suspended, an approval that was already answered, and
-one whose stored arguments no longer match their digest. It records the verdict
+one whose stored arguments no longer match their digest. It also refuses a run
+that was stopped while parked: the request is withdrawn, so the approval is not
+answered and the run ends `cancelled` without executing the tool (ADR-0030). It records the verdict
 once (`BEGIN IMMEDIATE`, so two clients cannot both win), rebuilds the transcript
 from `log.messages()` plus the system prompt, re-runs `on_tool_call` — the
 post-transform arguments are deliberately not in the log (ADR-0025) — executes
@@ -150,7 +152,8 @@ Derived views: `messages` (from `input_received`, `model_response`, `tool_result
 the replayable transcript exported to `runs/<id>.jsonl`.
 
 `run_finished` is written on every exit path — `ok`, `denied`, `budget_exhausted`,
-`pending_approval` and `error` — so the log alone says how a run ended. A
+`pending_approval`, `cancelled` and `error` — so the log alone says how a run
+ended. A
 suspended run writes one (`pending_approval`) and the resumed run writes another;
 the last one is the run's state, and both stay in the log because two endings
 really did happen (ADR-0029).
@@ -217,6 +220,7 @@ For that to be honest, the loop ends the root span on **every** exit path — `o
 | approval deny | tool message `denied by policy`; the model is told, the user is shown |
 | approval deferred | `RunResult(status="pending_approval")` with `pending.approval_id`; no tool ran, and `resume_run` continues from the log (ADR-0029) |
 | limits reached | one final call with tools disabled; then `RunResult(status="budget_exhausted")` with the partial transcript |
+| stop requested | `cancel_requested` is an event, not a flag; the loop honours it at the next step boundary — after the model call or tool call in flight — and ends `RunResult(status="cancelled")` with the partial answer. A stop recorded while the run is `pending_approval` makes the later resume refuse the approval and the tool never runs (ADR-0030) |
 | empty model answer | one retry with tools disabled; a second empty reply is `RunResult(status="error")`, never `ok` with no output |
 | Ctrl-C | `CancelledError` propagates; partial transcript is already durable |
 
