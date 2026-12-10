@@ -3,14 +3,17 @@
 > Build your own agent harness. You choose the loop, gateway, guardrails, retriever and tracing backend. 
 > The kit gives you the protocols, the registry, a replayable event log, approval gates and an eval harness.
 
-**Status: v0.8.0 released (2026-11-05).** The harness includes a registry-driven
+**Status: v0.9.0 released (2026-12-09).** The harness includes a registry-driven
 agent loop, event log, MCP tools, OTel/Langfuse and MLflow tracing, an eval CLI,
 three pluggable decision-model adapters, automatic entry-points discovery,
 subagents as child runs, opt-in parallel tool execution, and a web view over the
 same event log with bearer-token auth — read-only, or chat with in-page approvals.
-v0.8 adds the red-team suite, sealed PII at rest, and an opt-in
+v0.8 added the red-team suite, sealed PII at rest, and an opt-in
 OpenAI-compatible `/v1` surface, so a chat UI such as LibreChat can drive the
-same loop (ADR-0027, ADR-0028; no approvals there).
+same loop (ADR-0027, ADR-0028; no approvals there). v0.9 makes a run stoppable —
+API, CLI or the page's stop button — as an event the loop honours at a step
+boundary (ADR-0030), and gives the eval gate a preflight so it fails on the
+gateway instead of on the agent.
 See [`docs/milestones.md`](docs/milestones.md) for milestone evidence,
 [`docs/showcase-v0.7.md`](docs/showcase-v0.7.md) for the browser demo, and
 [`docs/librechat.md`](docs/librechat.md) for the chat-UI wiring. The
@@ -39,29 +42,34 @@ a YAML file. Swapping Qdrant for anything else is one class.
 
 ## Capability matrix
 
-| Capability | Registry source | v0.1 | v0.2 | v0.3 | v0.4 | v0.5 | v0.6 | v0.7 |
-|---|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| Agent loop + streaming | core | ● | | | | | | |
-| Tools (JSON-schema function calling) | decorator | ● | | | | | | |
-| Registry + entry-point discovery (on by default) | core | ● | | | ● | ● | | |
-| Skills (progressive disclosure) | filesystem | | ● | | | | | |
-| SQLite event log + sessions | core | | ● | | | | | |
-| `harness chat` REPL | core | | ● | | | | | |
-| Guardrails (4 built-ins) | decorator | | | ● | | | | |
-| Approval policy (side-effecting tools) | decorator | | | ● | | | | |
-| Escalation to human | tool | | | ● | | | | |
-| Retrieval (Qdrant default, FTS5 reference) | decorator | | | ● | | | | |
-| Laya decision model (advisory) | decorator | | | ● | | | | |
-| OTel → Langfuse exporters | core | | | | ● | | | |
-| MLflow exporter (one run per run, no SDK) | core | | | | | | ● | |
-| `harness eval` | core | | | | ● | | | |
-| MCP servers as a tool source | entry point | | | | ● | | | |
-| Manifest JSON Schema + docs | -- | | | | | ● | | |
-| Web widget (read-only, SSE) | extra | | | | | ● | | |
-| Subagents (`spawn_<name>` tools) | manifest + child manifest | | | | | | ● | |
-| FastAPI service + auth (bearer) | extra | | | | | | ● | |
-| Parallel tool execution (opt-in) | manifest flag | | | | | | ● | |
-| Chat + in-page approvals (opt-in) | extra | | | | | | | ● |
+| Capability | Registry source | v0.1 | v0.2 | v0.3 | v0.4 | v0.5 | v0.6 | v0.7 | v0.8 | v0.9 |
+|---|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| Agent loop + streaming | core | ● | | | | | | | | |
+| Tools (JSON-schema function calling) | decorator | ● | | | | | | | | |
+| Registry + entry-point discovery (on by default) | core | ● | | | ● | ● | | | | |
+| Skills (progressive disclosure) | filesystem | | ● | | | | | | | |
+| SQLite event log + sessions | core | | ● | | | | | | | |
+| `harness chat` REPL | core | | ● | | | | | | | |
+| Guardrails (4 built-ins) | decorator | | | ● | | | | | | |
+| Approval policy (side-effecting tools) | decorator | | | ● | | | | | | |
+| Escalation to human | tool | | | ● | | | | | | |
+| Retrieval (Qdrant default, FTS5 reference) | decorator | | | ● | | | | | | |
+| Laya decision model (advisory) | decorator | | | ● | | | | | | |
+| OTel → Langfuse exporters | core | | | | ● | | | | | |
+| MLflow exporter (one run per run, no SDK) | core | | | | | | ● | | | |
+| `harness eval` | core | | | | ● | | | | | |
+| MCP servers as a tool source | entry point | | | | ● | | | | | |
+| Manifest JSON Schema + docs | -- | | | | | ● | | | | |
+| Web widget (read-only, SSE) | extra | | | | | ● | | | | |
+| Subagents (`spawn_<name>` tools) | manifest + child manifest | | | | | | ● | | | |
+| FastAPI service + auth (bearer) | extra | | | | | | ● | | | |
+| Parallel tool execution (opt-in) | manifest flag | | | | | | ● | | | |
+| Chat + in-page approvals (opt-in) | extra | | | | | | | ● | | |
+| Red-team probe suite (promptfoo target) | extra | | | | | | | | ● | |
+| Sealed PII at rest (sentinel vault) | extra | | | | | | | | ● | |
+| OpenAI-compatible `/v1` surface (opt-in) | extra | | | | | | | | ● | |
+| Stop a run (API, CLI, page) | core | | | | | | | | | ● |
+| Eval gate preflight + run-log artifact | -- | | | | | | | | | ● |
 
 `●` shipped · `◐` stretch goal
 

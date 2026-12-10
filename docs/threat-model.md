@@ -1,16 +1,20 @@
 # Threat model: the web view and the event log
 
-**Status:** living document, current as of v0.8.0. Decisions are recorded in
+**Status:** living document, current as of v0.9.0. Decisions are recorded in
 [ADR-0018](adr/0018-web-widget-is-a-read-only-view-of-the-event-log.md) (the
 read-only view), [ADR-0021](adr/0021-service-auth-is-a-bearer-token.md) (auth,
 transport, rate limiting), [ADR-0023](adr/0023-the-web-ui-can-run-an-agent.md)
 (the opt-in chat write path) and
 [ADR-0028](adr/0028-a-chat-ui-can-drive-the-agent-over-v1.md)
-(the opt-in OpenAI-compatible `/v1` surface for LibreChat).
+(the opt-in OpenAI-compatible `/v1` surface for LibreChat) and
+[ADR-0030](adr/0030-a-stop-is-an-event-the-loop-honours-between-steps.md)
+(cancellation: a write endpoint, and why a stop is honoured between steps rather
+than inside a tool).
 
 **Scope.** `harness serve` (FastAPI + SSE), the SQLite event log it reads, the
 opt-in chat write path (`--manifest`), the opt-in OpenAI-compatible surface
-(`--openai-api`), and the bearer token that guards all of them. Out of scope: the
+(`--openai-api`), the cancel endpoint, and the bearer token that guards all of
+them. Out of scope: the
 model gateway, tool implementations, the host OS, and any other exporter
 (Langfuse, MLflow). Those have their own data flows and are named in the
 non-claims below.
