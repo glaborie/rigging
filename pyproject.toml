@@ -28,7 +28,7 @@ dependencies = [
 qdrant = ["qdrant-client>=1.10"]
 langfuse = ["opentelemetry-sdk>=1.25", "opentelemetry-exporter-otlp-proto-http>=1.25"]
 mcp = ["mcp>=2.0"]
-laya = ["laya>=0.3", "torch>=2.4", "transformers>=4.44"]
+laya = ["laya>=0.3", "torch>=2.4", "transformers>=5.25.0"]
 service = ["fastapi>=0.111", "uvicorn>=0.30"]
 browser = ["playwright>=1.45"]
 vault = ["cryptography>=42"]
