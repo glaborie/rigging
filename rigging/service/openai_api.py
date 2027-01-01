@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import queue
 import threading
 import time
@@ -58,6 +59,8 @@ MAX_MESSAGE_CHARS = 32_000
 #: large model call that the manifest's token budget only sees after the fact.
 MAX_MESSAGES = 200
 MAX_CONVERSATION_CHARS = 200_000
+
+logger = logging.getLogger(__name__)
 
 #: A LibreChat conversation id is the client's key, not ours: hash it so a header
 #: can never collide with a harness session id or travel into the log verbatim.
@@ -294,50 +297,27 @@ class OpenAIBridge:
                 events.put(("done", self._turn(turn.prompt, turn.history,
                                                turn.session_id, emit, run_id=run_id)))
             except Exception as exc:  # handed to the stream, not raised here
+                logger.exception("openai stream turn failed")
                 events.put(("error", exc))
 
         threading.Thread(target=work, name="rigging-openai-stream", daemon=True).start()
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
-        finished = False
-        try:
-            yield _chunk(completion_id, created, self.model_id,
-                         {"role": "assistant", "content": ""}, None)
-            streamed: list[str] = []
-            while True:
-                kind, value = events.get()
-                if kind == "text":
-                    streamed.append(value)
-                    yield _chunk(completion_id, created, self.model_id,
-                                 {"content": value}, None)
-                    continue
-                if kind == "error":
-                    finished = True
-                    # A frame, not a broken connection: the UI shows the reason and
-                    # the client is not left waiting for a `[DONE]` that never comes.
-                    yield _error_frame(value)
-                    yield "data: [DONE]\n\n"
-                    return
-                finished = True
-                result: RunResult = value
-                seen = "".join(streamed)
-                if not seen:
-                    # A denial, or a budget-exhausted run whose final answer was a
-                    # non-streamed call: there are no deltas, but there is a reason.
-                    for piece in _pieces(_content(result)):
-                        yield _chunk(completion_id, created, self.model_id,
-                                     {"content": piece}, None)
-                elif result.output and result.output != seen:
-                    # The budget-exhausted final answer is a second, non-streamed model
-                    # call. It is the authoritative output, so deliver it even though
-                    # the narration before it already went out.
-                    for piece in _pieces(result.output):
-                        yield _chunk(completion_id, created, self.model_id,
-                                     {"content": piece}, None)
-                yield _final_chunk(completion_id, created, self.model_id, result)
-                if include_usage:
-                    yield _usage_chunk(completion_id, created, self.model_id, result)
+        yield _chunk(completion_id, created, self.model_id,
+                     {"role": "assistant", "content": ""}, None)
+        streamed: list[str] = []
+        while True:
+            kind, value = events.get()
+            if kind == "text":
+                streamed.append(value)
+                yield _chunk(completion_id, created, self.model_id,
+                             {"content": value}, None)
+                continue
+            if kind == "error":
+                # A frame, not a broken connection: the UI shows the reason and
+                # the client is not left waiting for a `[DONE]` that never comes.
+                yield _error_frame()
                 yield "data: [DONE]\n\n"
                 return
         finally:
@@ -362,10 +342,10 @@ class OpenAIBridge:
         yield _chunk(completion_id, created, self.model_id,
                      {"role": "assistant", "content": ""}, None)
         try:
-            result = self._turn(turn.prompt, turn.history, turn.session_id,
-                                run_id=run_id)
-        except Exception as exc:  # a frame, not a broken connection
-            yield _error_frame(exc)
+            result = self._turn(turn.prompt, turn.history, turn.session_id)
+        except Exception:  # a frame, not a broken connection
+            logger.exception("openai buffered stream turn failed")
+            yield _error_frame()
             yield "data: [DONE]\n\n"
             return
         for piece in _pieces(_content(result)):
@@ -563,6 +543,7 @@ def _usage_chunk(completion_id: str, created: int, model: str,
     return f"data: {json.dumps(body)}\n\n"
 
 
-def _error_frame(exc: Exception) -> str:
-    body = {"error": {"message": str(exc), "type": type(exc).__name__, "code": 500}}
+def _error_frame() -> str:
+    body = {"error": {"message": PUBLIC_MESSAGES["run_failed"],
+                      "type": "run_failed", "code": 500}}
     return f"data: {json.dumps(body)}\n\n"

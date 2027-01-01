@@ -30,6 +30,7 @@ from fastapi.testclient import TestClient  # noqa: E402  (after importorskip)
 
 from rigging.service import create_app  # noqa: E402
 from rigging.service.openai_api import (  # noqa: E402
+    PUBLIC_MESSAGES,
     ChatCompletionRequest,
     OpenAIBridge,
     PreparedTurn,
@@ -480,6 +481,44 @@ def test_a_budget_final_answer_is_not_lost_after_streamed_text(tmp_path):
     assert text == "checking… here is what I have"
     assert any(c["choices"] and c["choices"][0]["finish_reason"] == "length"
                for c in frames)
+
+
+def test_a_stream_error_does_not_return_the_exception_text(tmp_path):
+    """The SSE error frame is a constant, not the exception text (CodeQL)."""
+    bridge = _plain_bridge(tmp_path, None)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("internal detail: /srv/gateway body sk-do-not-echo")
+
+    bridge._turn = boom  # type: ignore[method-assign]
+    turn = PreparedTurn("hi", [], "lc_x")
+    body = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}])
+    raw = list(bridge.stream(turn, body))
+    frames = [json.loads(frame[len("data: "):]) for frame in raw
+              if frame.startswith("data: ") and frame != "data: [DONE]\n\n"]
+    error = frames[-1]["error"]
+    assert error["message"] == PUBLIC_MESSAGES["run_failed"]
+    assert error["type"] == "run_failed"
+    assert "sk-do-not-echo" not in "".join(raw)
+    assert "/srv/gateway" not in "".join(raw)
+
+
+def test_a_buffered_stream_error_does_not_return_the_exception_text(tmp_path):
+    """The guardrailed path leaks no more than the live path does."""
+    bridge = _plain_bridge(tmp_path, None)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("internal detail: /srv/gateway body sk-do-not-echo")
+
+    bridge._turn = boom  # type: ignore[method-assign]
+    raw = list(bridge._buffered_stream(PreparedTurn("hi", [], "lc_x"), False))
+    frames = [json.loads(frame[len("data: "):]) for frame in raw
+              if frame.startswith("data: ") and frame != "data: [DONE]\n\n"]
+    error = frames[-1]["error"]
+    assert error["message"] == PUBLIC_MESSAGES["run_failed"]
+    assert error["type"] == "run_failed"
+    assert "sk-do-not-echo" not in "".join(raw)
+    assert "/srv/gateway" not in "".join(raw)
 
 
 def test_streaming_waits_for_output_guardrails(tmp_path):
