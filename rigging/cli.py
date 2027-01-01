@@ -54,7 +54,8 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--defaults", default=None, help="harness.yaml to merge under the manifest")
     run.add_argument("--session", default=None, help="continue an existing session id")
     run.add_argument("--show-reasoning", action="store_true", help="stream reasoning deltas")
-    run.add_argument("--yes", action="store_true", help="approve side-effecting tools (demo only)")
+    run.add_argument("--yes", action="store_true",
+                     help="approve side-effecting tools (demo only; replay requires it too)")
     run.add_argument("--replay", metavar="JSONL", default=None,
                      help="replay a recorded transcript instead of calling the API (offline)")
     run.add_argument("--json", action="store_true", help="print the RunResult as JSON")
@@ -225,7 +226,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         result = run_agent(spec, args.prompt, log=log, session_id=args.session,
                            stream=stream,
                            client=client,
-                           approval=ScriptedApproval(True) if args.yes or args.replay else None)
+                           approval=ScriptedApproval(True) if args.yes else None)
 
     if not args.json:
         print()
