@@ -294,8 +294,10 @@ class OpenAIBridge:
 
         def work() -> None:
             try:
-                events.put(("done", self._turn(turn.prompt, turn.history,
-                                               turn.session_id, emit, run_id=run_id)))
+                events.put(("done", self._turn(
+                    turn.prompt, turn.history, turn.session_id, emit,
+                    run_id=run_id, cancel=cancel, on_run=on_run,
+                )))
             except Exception as exc:  # handed to the stream, not raised here
                 logger.exception("openai stream turn failed")
                 events.put(("error", exc))
@@ -304,20 +306,44 @@ class OpenAIBridge:
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
-        yield _chunk(completion_id, created, self.model_id,
-                     {"role": "assistant", "content": ""}, None)
-        streamed: list[str] = []
-        while True:
-            kind, value = events.get()
-            if kind == "text":
-                streamed.append(value)
-                yield _chunk(completion_id, created, self.model_id,
-                             {"content": value}, None)
-                continue
-            if kind == "error":
-                # A frame, not a broken connection: the UI shows the reason and
-                # the client is not left waiting for a `[DONE]` that never comes.
-                yield _error_frame()
+        finished = False
+        try:
+            yield _chunk(completion_id, created, self.model_id,
+                         {"role": "assistant", "content": ""}, None)
+            streamed: list[str] = []
+            while True:
+                kind, value = events.get()
+                if kind == "text":
+                    streamed.append(value)
+                    yield _chunk(completion_id, created, self.model_id,
+                                 {"content": value}, None)
+                    continue
+                if kind == "error":
+                    finished = True
+                    # A frame, not a broken connection: the UI shows the reason and
+                    # the client is not left waiting for a `[DONE]` that never comes.
+                    yield _error_frame()
+                    yield "data: [DONE]\n\n"
+                    return
+                finished = True
+                result: RunResult = value
+                seen = "".join(streamed)
+                if not seen:
+                    # A denial, or a budget-exhausted run whose final answer was a
+                    # non-streamed call: there are no deltas, but there is a reason.
+                    for piece in _pieces(_content(result)):
+                        yield _chunk(completion_id, created, self.model_id,
+                                     {"content": piece}, None)
+                elif result.output and result.output != seen:
+                    # The budget-exhausted final answer is a second, non-streamed model
+                    # call. It is the authoritative output, so deliver it even though
+                    # the narration before it already went out.
+                    for piece in _pieces(result.output):
+                        yield _chunk(completion_id, created, self.model_id,
+                                     {"content": piece}, None)
+                yield _final_chunk(completion_id, created, self.model_id, result)
+                if include_usage:
+                    yield _usage_chunk(completion_id, created, self.model_id, result)
                 yield "data: [DONE]\n\n"
                 return
         finally:
@@ -342,7 +368,8 @@ class OpenAIBridge:
         yield _chunk(completion_id, created, self.model_id,
                      {"role": "assistant", "content": ""}, None)
         try:
-            result = self._turn(turn.prompt, turn.history, turn.session_id)
+            result = self._turn(turn.prompt, turn.history, turn.session_id,
+                                run_id=run_id)
         except Exception:  # a frame, not a broken connection
             logger.exception("openai buffered stream turn failed")
             yield _error_frame()
@@ -360,7 +387,9 @@ class OpenAIBridge:
 
     def _turn(self, prompt: str, history: list[Message], session_id: str,
               stream: Callable[[ModelDelta], None] | None = None,
-              run_id: str | None = None) -> RunResult:
+              run_id: str | None = None, *,
+              cancel: Any = None,
+              on_run: Callable[[str], None] | None = None) -> RunResult:
         log = EventLog(self.db)
         try:
             sid = log.start_session(session_id, title=self.spec.name,
@@ -371,6 +400,11 @@ class OpenAIBridge:
             # idempotent: `run_agent` confirms this id rather than opening another.
             run_id = log.start_run(session_id=sid, spec_hash=self.spec.spec_hash,
                                    model=self.spec.model, run_id=run_id)
+            if on_run is not None:
+                on_run(run_id)
+            if cancel is not None and cancel.is_set():
+                log.request_cancel(run_id, reason="client disconnected",
+                                   by="openai_api")
             try:
                 result = run_agent(
                     self.spec, prompt, log=log, session_id=sid, history=history,
