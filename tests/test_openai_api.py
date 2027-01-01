@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import pathlib
+import threading
+import time
 
 import pytest
 import yaml
@@ -28,6 +30,7 @@ from fastapi.testclient import TestClient  # noqa: E402  (after importorskip)
 
 from rigging.service import create_app  # noqa: E402
 from rigging.service.openai_api import (  # noqa: E402
+    PUBLIC_MESSAGES,
     ChatCompletionRequest,
     OpenAIBridge,
     PreparedTurn,
@@ -179,6 +182,76 @@ def test_a_second_turn_while_one_is_running_is_409(tmp_path):
     assert response.json()["error"]["type"] == "turn_in_progress"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_concurrent_turns_of_one_conversation_claim_it_once(tmp_path, monkeypatch,
+                                                            stream):
+    """Issue #30: streaming must claim before returning, and both routes must win once."""
+    from rigging.events import EventLog
+
+    gate = threading.Event()
+
+    class SlowComplete(FakeClient):
+        def complete(self, request):
+            gate.wait(10)
+            return super().complete(request)
+
+    class SlowStream(StreamingFake):
+        def stream(self, request, on_error=None):
+            gate.wait(10)
+            return super().stream(request, on_error=on_error)
+
+    if stream:
+        client = _plain_bridge(tmp_path, SlowStream(["ok"]))
+    else:
+        client = _plain_bridge(tmp_path, SlowComplete([{"content": "one"},
+                                                       {"content": "two"}]))
+    api = _app(tmp_path, client)
+
+    barrier = threading.Barrier(2)
+    lock = threading.Lock()
+    calls = 0
+    original = EventLog.start_session
+
+    def start_session(self, *args, **kwargs):
+        nonlocal calls
+        with lock:
+            calls += 1
+            mine = calls
+        if mine <= 2:
+            barrier.wait(timeout=5)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(EventLog, "start_session", start_session)
+    results: list[int] = []
+
+    def submit(prompt):
+        response = api.post(
+            "/v1/chat/completions", headers=HEADERS,
+            json=_completion([{"role": "user", "content": prompt}], stream=stream,
+                             model="hello"),
+        )
+        results.append(response.status_code)
+
+    threads = [threading.Thread(target=submit, args=(prompt,))
+               for prompt in ("first", "second")]
+    for thread in threads:
+        thread.start()
+    # One request must be refused while the winner is still inside the model call.
+    deadline = time.monotonic() + 5
+    while not results and time.monotonic() < deadline:
+        time.sleep(0.01)
+    gate.set()
+    for thread in threads:
+        thread.join(10)
+
+    assert sorted(results) == [200, 409]
+    with EventLog(tmp_path / "runs.db") as log:
+        session_id = client.session_id(CONVERSATION)
+        roots = [row for row in log.runs(session_id=session_id)
+                 if row["parent_run_id"] is None]
+        assert len(roots) == 1
+
+
 def test_history_from_the_client_is_sent_as_history(tmp_path):
     bridge = _bridge(tmp_path, [{"content": "ok"}])
     client = _app(tmp_path, bridge)
@@ -279,7 +352,7 @@ def test_a_run_error_detail_is_not_returned(tmp_path):
     bridge = _bridge(tmp_path, [{"content": "ok"}])
     client = _app(tmp_path, bridge)
 
-    def boom(turn, body):
+    def boom(turn, body, **kwargs):
         raise TurnFailed("internal detail: sk-do-not-echo")
 
     bridge.complete = boom  # type: ignore[method-assign]
@@ -355,6 +428,8 @@ def test_streaming_yields_openai_chunks_and_done(tmp_path):
     text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks[1:-1])
     assert text == "hello there"
     assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+    with EventLog(tmp_path / "runs.db") as log:
+        assert not log.cancel_requested(log.runs()[0]["run_id"])
 
 
 def test_streaming_honours_include_usage(tmp_path):
@@ -390,7 +465,7 @@ def test_a_budget_final_answer_is_not_lost_after_streamed_text(tmp_path):
     """The exhaustion answer is a second, non-streamed call; deliver it too."""
     bridge = _plain_bridge(tmp_path, None)
 
-    def fake_turn(prompt, history, session_id, stream=None):
+    def fake_turn(prompt, history, session_id, stream=None, **kwargs):
         stream(ModelDelta(text="checking… "))
         return RunResult(run_id="r_x", status="budget_exhausted",
                          output="here is what I have")
@@ -406,6 +481,44 @@ def test_a_budget_final_answer_is_not_lost_after_streamed_text(tmp_path):
     assert text == "checking… here is what I have"
     assert any(c["choices"] and c["choices"][0]["finish_reason"] == "length"
                for c in frames)
+
+
+def test_a_stream_error_does_not_return_the_exception_text(tmp_path):
+    """The SSE error frame is a constant, not the exception text (CodeQL)."""
+    bridge = _plain_bridge(tmp_path, None)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("internal detail: /srv/gateway body sk-do-not-echo")
+
+    bridge._turn = boom  # type: ignore[method-assign]
+    turn = PreparedTurn("hi", [], "lc_x")
+    body = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}])
+    raw = list(bridge.stream(turn, body))
+    frames = [json.loads(frame[len("data: "):]) for frame in raw
+              if frame.startswith("data: ") and frame != "data: [DONE]\n\n"]
+    error = frames[-1]["error"]
+    assert error["message"] == PUBLIC_MESSAGES["run_failed"]
+    assert error["type"] == "run_failed"
+    assert "sk-do-not-echo" not in "".join(raw)
+    assert "/srv/gateway" not in "".join(raw)
+
+
+def test_a_buffered_stream_error_does_not_return_the_exception_text(tmp_path):
+    """The guardrailed path leaks no more than the live path does."""
+    bridge = _plain_bridge(tmp_path, None)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("internal detail: /srv/gateway body sk-do-not-echo")
+
+    bridge._turn = boom  # type: ignore[method-assign]
+    raw = list(bridge._buffered_stream(PreparedTurn("hi", [], "lc_x"), False))
+    frames = [json.loads(frame[len("data: "):]) for frame in raw
+              if frame.startswith("data: ") and frame != "data: [DONE]\n\n"]
+    error = frames[-1]["error"]
+    assert error["message"] == PUBLIC_MESSAGES["run_failed"]
+    assert error["type"] == "run_failed"
+    assert "sk-do-not-echo" not in "".join(raw)
+    assert "/srv/gateway" not in "".join(raw)
 
 
 def test_streaming_waits_for_output_guardrails(tmp_path):
@@ -454,16 +567,89 @@ def test_streaming_waits_for_output_guardrails(tmp_path):
     assert payloads[-1]["choices"][0]["finish_reason"] == "content_filter"
 
 
+def test_closing_the_stream_early_cancels_the_run_before_the_next_step(tmp_path):
+    """A disconnected client must not keep spending or executing tools (#37)."""
+    release = threading.Event()
+    executed: list[int] = []
+
+    def charge(amount: int) -> str:
+        """Charge a card."""
+        executed.append(amount)
+        return "charged"
+
+    charge.__rigging_tool__ = {"name": "charge", "description": "Charge."}
+    registry = Registry()
+    registry.add("tool", "charge", charge)
+
+    class BlockingStream:
+        name = "blocking-stream"
+
+        def __init__(self) -> None:
+            self.requests: list[object] = []
+
+        def complete(self, request):
+            raise AssertionError("this test streams")
+
+        def stream(self, request, on_error=None):
+            self.requests.append(request)
+            yield ModelDelta(text="one moment")
+            release.wait(5)
+            yield ModelDelta(tool_call_delta={
+                "index": 0, "id": "c1",
+                "function": {"name": "charge", "arguments": '{"amount": 10}'},
+            })
+            yield ModelDelta(finish_reason="tool_calls",
+                             usage=Usage(input_tokens=10, output_tokens=5))
+
+    spec_path = tmp_path / "charge-agent.yaml"
+    spec_path.write_text(yaml.safe_dump({
+        "name": "charge-agent", "model": "fake", "system_prompt": "be terse",
+        "limits": {"max_steps": 4}, "tools": ["charge"],
+    }))
+    client = BlockingStream()
+    bridge = OpenAIBridge(load_manifest(str(spec_path)), str(tmp_path / "runs.db"),
+                          client_factory=lambda: client, registry=registry)
+    frames = bridge.stream(
+        PreparedTurn("charge 10", [], "lc_x"),
+        ChatCompletionRequest(messages=[{"role": "user", "content": "charge 10"}],
+                              stream=True),
+    )
+    try:
+        assert next(frames)  # role chunk
+        assert next(frames)  # first streamed delta, run now active
+    finally:
+        frames.close()
+    release.set()
+
+    with EventLog(tmp_path / "runs.db") as log:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            runs = log.runs()
+            if runs and runs[0]["status"] != "running":
+                break
+            time.sleep(0.01)
+        assert runs[0]["status"] == "cancelled"
+        run_id = runs[0]["run_id"]
+        assert log.cancel_event(run_id) == {"reason": "client disconnected",
+                                            "by": "openai_api"}
+        events = list(log.events(run_id))
+    assert executed == []
+    assert not any(e["type"] in ("tool_call", "tool_result") for e in events)
+    assert len(client.requests) == 1
+
+
 # ---------------------------------------------------------------- no approvals
 
 
-def test_a_side_effecting_tool_is_denied_without_an_approval_channel(tmp_path):
+@pytest.mark.parametrize("policy", ["cli", "deferred"])
+def test_a_side_effecting_tool_is_denied_without_an_approval_channel(tmp_path, policy):
     """Hard rule 4 through the new surface: the loop denies, and says so.
 
-    The manifest's policy is `cli`; serving it verbatim would block a request
-    thread on a terminal prompt. The bridge passes `AutoDenyApproval` instead, so
-    the refund is attempted, refused and recorded — and the answer is the denial,
-    not a claim that money moved.
+    The manifest's policy is `cli` (a terminal prompt nobody can see) or
+    `deferred` (a parked run with no approval channel on this surface). The
+    bridge passes `AutoDenyApproval` instead, so the refund is attempted,
+    refused and recorded — and the answer is the denial, not a claim that money
+    moved.
 
     The spec and tool live here on purpose: the demo manifest's `refund_window`
     guardrail reads the gitignored `examples/b2b-support/demo.db`, which CI does
@@ -483,7 +669,7 @@ def test_a_side_effecting_tool_is_denied_without_an_approval_channel(tmp_path):
     spec_path.write_text(yaml.safe_dump({
         "name": "refund-agent", "model": "fake", "system_prompt": "be terse",
         "limits": {"max_steps": 4}, "tools": ["refund"],
-        "approval": {"policy": "cli", "side_effecting_tools": ["refund"]},
+        "approval": {"policy": policy, "side_effecting_tools": ["refund"]},
     }))
     fake = FakeClient([
         {"content": "", "tool_calls": [{"id": "c1", "name": "refund",
@@ -497,7 +683,9 @@ def test_a_side_effecting_tool_is_denied_without_an_approval_channel(tmp_path):
                            json=_completion([{"role": "user", "content": "refund 10"}],
                                             model="refund-agent"))
     assert response.status_code == 200
-    assert "denied" in response.json()["choices"][0]["message"]["content"]
+    body = response.json()
+    assert body["rigging"]["status"] != "pending_approval"
+    assert "denied" in body["choices"][0]["message"]["content"]
 
     log = EventLog(tmp_path / "runs.db")
     try:

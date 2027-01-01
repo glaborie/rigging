@@ -274,6 +274,28 @@ def test_an_expired_approval_denies_even_when_approved(tmp_path: Path,
     assert verdict["note"].startswith("expired")
 
 
+def test_resuming_under_an_edited_manifest_is_refused(tmp_path: Path) -> None:
+    """The approval is bound to the manifest that will enforce it (issue #27)."""
+    counts: dict[str, int] = {}
+    client = FakeClient([_refund(), _resp("done")])
+    reg = _registry(counts)
+    spec = _spec()
+    spec.spec_hash = "abc123"               # what start_run recorded for the original
+    edited = _spec()
+    edited.spec_hash = "def456"
+    with EventLog(tmp_path / "r.db") as log:
+        first = run_agent(spec, "refund 10", registry=reg, client=client, log=log)
+        with pytest.raises(RiggingError, match="refusing to resume under a different manifest"):
+            resume_run(edited, first.run_id, approved=True, approver="alice",
+                       registry=reg, client=client, log=log)
+        assert log.get_run(first.run_id)["status"] == "pending_approval"  # type: ignore[index]
+        second = resume_run(spec, first.run_id, approved=True, approver="alice",
+                            registry=reg, client=client, log=log)
+
+    assert second.status == "ok"
+    assert counts["refund"] == 1
+
+
 def test_an_edited_request_cannot_turn_into_another_approval(tmp_path: Path) -> None:
     """The approval is bound to the arguments it was issued against."""
     counts: dict[str, int] = {}

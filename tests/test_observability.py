@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import json
 
+import pytest
 import yaml
 
+from rigging.errors import ManifestError
 from rigging.events import EventLog
 from rigging.loop import run_agent
 from rigging.manifest import load_manifest
@@ -120,6 +122,50 @@ def test_every_span_gets_an_explicit_observation_type(tmp_path, monkeypatch):
     assert types["invoke_agent"]["langfuse.observation.type"] == "agent"
     assert types["chat"]["langfuse.observation.type"] == "generation"
     assert types["execute_tool"]["langfuse.observation.type"] == "tool"
+
+
+def test_tool_span_output_is_guardrailed_and_redacted(tmp_path, monkeypatch):
+    """A tool result must not reach a trace before on_tool_result or redaction."""
+    from rigging.guardrails.pii import PIIPseudonymiseGuardrail, PIIRedactionGuardrail
+    from rigging.manifest import GuardrailRef, Guardrails
+    from rigging.registry import Registry
+
+    email = "joel@example.com"
+
+    def lookup() -> str:
+        """Look up a customer."""
+        return f"customer {email}"
+
+    lookup.__rigging_tool__ = {  # type: ignore[attr-defined]
+        "name": "lookup", "description": "Lookup.", "side_effecting": False,
+    }
+    for name, cls, guardrail, expected in (
+        ("pseudonymise", PIIPseudonymiseGuardrail, "pii_pseudonymise",
+         "customer [EMAIL_1]"),
+        ("redact", PIIRedactionGuardrail, "pii_redaction", "customer [REDACTED]"),
+    ):
+        registry = Registry()
+        registry.add("guardrail", guardrail, cls)
+        registry.add("tool", "lookup", lookup)
+        exporter = RecordingExporter()
+        _patched_exporters(monkeypatch, exporter)
+        spec = _spec(tmp_path, tools=["lookup"], observability={"exporters": ["console"]})
+        spec.guardrails = Guardrails(
+            on_input=[GuardrailRef(name=guardrail)],
+            on_tool_result=([GuardrailRef(name=guardrail)]
+                            if guardrail == "pii_pseudonymise" else []),
+        )
+        run_agent(spec, "email me", log=EventLog(tmp_path / f"{name}.db"),
+                  registry=registry, client=FakeClient([
+                      {"role": "assistant", "content": "", "tool_calls": [
+                          {"id": "1", "name": "lookup", "arguments": {}}]},
+                      {"role": "assistant", "content": "done"},
+                  ]))
+        ended = dict(exporter.ended)
+        assert json.loads(ended["execute_tool"]["langfuse.observation.output"]) == expected
+        tool_spans = [attrs for name, attrs in exporter.spans + exporter.ended
+                      if name == "execute_tool"]
+        assert all(email not in json.dumps(attrs) for attrs in tool_spans)
 
 
 def test_capture_content_false_keeps_content_out_of_spans(tmp_path, monkeypatch):
@@ -536,3 +582,28 @@ def test_langfuse_exporter_repeats_trace_attributes_on_every_span():
         assert span.attributes["langfuse.user.id"] == "u_1"
         assert span.attributes["langfuse.trace.metadata.tools_called"] == "refund_order"
     assert child.attributes["gen_ai.tool.name"] == "escalate_to_human"
+
+
+def test_error_before_the_first_step_still_ends_the_run_and_closes_exporters(
+    tmp_path, monkeypatch
+):
+    """A missing system_prompt_file must not leave status='running' or exporters open."""
+    exporter = RecordingExporter()
+    _patched_exporters(monkeypatch, exporter)
+    spec = _spec(
+        tmp_path,
+        system_prompt_file="missing.txt",
+        observability={"exporters": ["console"]},
+    )
+    with EventLog(tmp_path / "e.db") as log:
+        with pytest.raises(ManifestError, match="system_prompt_file not found"):
+            run_agent(spec, "go", log=log, client=FakeClient([]))
+        row = log.runs()[0]
+        events = list(log.events(row["run_id"]))
+
+    assert row["status"] == "error"
+    assert exporter.closed is True
+    finished = [e for e in events if e["type"] == "run_finished"]
+    assert len(finished) == 1
+    assert finished[0]["payload"]["status"] == "error"
+    assert "system_prompt_file not found" in finished[0]["payload"]["error"]
