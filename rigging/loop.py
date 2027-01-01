@@ -1069,25 +1069,32 @@ def _suspend(log: EventLog, run_id: str, call: ToolCall, reason: str) -> _Suspen
     return _Suspended(pending)
 
 
-def _prepare_call(
-    call: ToolCall, tools: dict[str, Any], agent: Assembled, log: EventLog, run_id: str
-) -> tuple[_CallJob, ToolResult | None]:
-    """Everything that must happen serially: event, span, guardrails, approval."""
+def _start_tool_span(agent: Assembled, call: ToolCall, tool: Any, *,
+                     resumed: bool = False) -> Any:
+    """Open the `execute_tool` span for a call that is about to be prepared."""
+    attributes: dict[str, Any] = {
+        "langfuse.observation.type": "tool",
+        "gen_ai.operation.name": "execute_tool",
+        "gen_ai.tool.name": call.name,
+        "rigging.tool.side_effecting": bool(getattr(tool, "side_effecting", False)),
+        **_content(agent.spec, input_value=call.arguments),
+    }
+    if resumed:
+        attributes["rigging.resumed"] = True
+    return _span(agent, "execute_tool", attributes)
+
+
+def _prepare_call(call: ToolCall, tools: dict[str, Any], agent: Assembled, log: EventLog,
+                  run_id: str, *, start_span: bool = True) -> tuple[_CallJob, ToolResult | None]:
+    """Everything that must happen serially: event, span, guardrails, approval.
+
+    Parallel batches pass `start_span=False` and open their tool spans during
+    the serial finish phase, so sibling tool spans never overlap on the
+    exporter's nesting stack (issue #29).
+    """
     log.append(run_id, "tool_call", call.model_dump())
-    tool_span = _span(
-        agent,
-        "execute_tool",
-        {
-            "langfuse.observation.type": "tool",
-            "gen_ai.operation.name": "execute_tool",
-            "gen_ai.tool.name": call.name,
-            "rigging.tool.side_effecting": bool(
-                getattr(tools.get(call.name), "side_effecting", False)
-            ),
-            **_content(agent.spec, input_value=call.arguments),
-        },
-    )
     tool = tools.get(call.name)
+    tool_span = _start_tool_span(agent, call, tool) if start_span else None
     job = _CallJob(call=call, tool=tool, span=tool_span)
     if tool is None:
         return job, ToolResult.error(
@@ -1117,11 +1124,9 @@ def _prepare_call(
         except ApprovalPending as deferred:
             # A deferred policy has no answer in this process: end the span that
             # was opened for a call that will not run, and stop the run here.
-            _end_span(
-                agent,
-                tool_span,
-                {"rigging.status": "pending_approval", "gen_ai.tool.name": call.name},
-            )
+            span = tool_span if tool_span is not None else _start_tool_span(agent, call, tool)
+            _end_span(agent, span, {"rigging.status": "pending_approval",
+                                    "gen_ai.tool.name": call.name})
             raise _suspend(log, run_id, proposed, deferred.reason) from None
         log.append(
             run_id, "approval_verdict", {"tool": call.name, "approved": approved, "note": note}
@@ -1135,15 +1140,10 @@ def _finish_call(
     job: _CallJob, result: ToolResult, agent: Assembled, log: EventLog, run_id: str
 ) -> Message:
     """Everything that must stay on the main thread: spans, handoff, events, message."""
-    _end_span(
-        agent,
-        job.span,
-        {
-            "rigging.tool.denied": result.denied,
-            "rigging.tool.is_error": result.is_error,
-            **_content(agent.spec, output_value=result.content),
-        },
-    )
+    span = job.span if job.span is not None else _start_tool_span(agent, job.call, job.tool)
+    _end_span(agent, span, {"rigging.tool.denied": result.denied,
+                            "rigging.tool.is_error": result.is_error,
+                            **_content(agent.spec, output_value=result.content)})
     if job.call.name == "escalate_to_human" and not result.is_error:
         _capture_handoff(agent, result.content, log, run_id)
 
@@ -1206,18 +1206,17 @@ def _execute_calls_parallel(
     results: list[ToolResult | None] = []
     try:
         for call in calls:
-            job, early = _prepare_call(call, tools, agent, log, run_id)
+            job, early = _prepare_call(call, tools, agent, log, run_id, start_span=False)
             jobs.append(job)
             results.append(early)
     except _Suspended:
         # Nothing ran, so every prepared span is a call that never happened:
         # end them before the run stops, or the trace claims work it did not do.
         for job in jobs:
-            _end_span(
-                agent,
-                job.span,
-                {"rigging.status": "pending_approval", "gen_ai.tool.name": job.call.name},
-            )
+            span = job.span if job.span is not None else _start_tool_span(
+                agent, job.call, job.tool)
+            _end_span(agent, span, {"rigging.status": "pending_approval",
+                                    "gen_ai.tool.name": job.call.name})
         raise
 
     runnable = [(index, job) for index, job in enumerate(jobs) if results[index] is None]
