@@ -1368,6 +1368,12 @@ def resume_run(
                 steps=_model_steps(log, run_id),
             )
 
+        if row["spec_hash"] != spec.spec_hash:
+            raise RiggingError(
+                f"run {run_id!r} was started under spec_hash {row['spec_hash']!r} but "
+                f"the loaded manifest hashes to {spec.spec_hash!r}; refusing to resume "
+                "under a different manifest")
+
         arguments = pending.get("arguments") or {}
         digest = pending.get("arguments_sha256")
         if digest and digest != _arguments_digest(arguments):
