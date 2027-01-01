@@ -1110,7 +1110,7 @@ def _continue_run(spec: AgentSpec, run_id: str, session_id: str, pending: dict[s
     system = spec.prompt().strip()
     if agent.skills is not None:
         system = f"{system}\n\n{agent.skills.index_block(spec.skills)}".strip()
-    messages = log.messages(run_id)
+    messages = log.session_messages(session_id)
     if system and not any(m.role == "system" for m in messages):
         messages.insert(0, Message(role="system", content=system))
 
