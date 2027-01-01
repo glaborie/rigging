@@ -34,7 +34,7 @@ from rigging.events import EventLog
 from rigging.manifest import AgentSpec
 from rigging.pricing import PriceTable
 from rigging.protocols import Allow, Deny, Transform, Verdict
-from rigging.redact import redact_value
+from rigging.redact import redact_text, redact_value
 from rigging.registry import DEFAULT_REGISTRY, Registry
 from rigging.skills import FilesystemSkillResolver
 from rigging.types import (
@@ -1130,9 +1130,6 @@ def _finish_call(
 ) -> Message:
     """Everything that must stay on the main thread: spans, handoff, events, message."""
     span = job.span if job.span is not None else _start_tool_span(agent, job.call, job.tool)
-    _end_span(agent, span, {"rigging.tool.denied": result.denied,
-                            "rigging.tool.is_error": result.is_error,
-                            **_content(agent.spec, output_value=result.content)})
     if job.call.name == "escalate_to_human" and not result.is_error:
         _capture_handoff(agent, result.content, log, run_id)
 
@@ -1151,10 +1148,10 @@ def _finish_call(
     # Spans end after the guardrail with the transformed content, and pass the
     # same stateless redaction floor as the log: pii_redaction has no
     # on_tool_result hook, so raw tool output would otherwise reach the traces.
-    _end_span(agent, job.span, {"rigging.tool.denied": result.denied,
-                                "rigging.tool.is_error": result.is_error,
-                                **_content(agent.spec,
-                                           output_value=redact_text(result.content))})
+    _end_span(agent, span, {"rigging.tool.denied": result.denied,
+                            "rigging.tool.is_error": result.is_error,
+                            **_content(agent.spec,
+                                       output_value=redact_text(result.content))})
     log.append(run_id, "tool_result", {"call_id": result.call_id, "name": result.name,
                                        "content": result.content, "is_error": result.is_error,
                                        "denied": result.denied, "duration_ms": result.duration_ms})
