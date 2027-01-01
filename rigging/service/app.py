@@ -111,16 +111,6 @@ def approvals(db: str | Path, limit: int = 50) -> list[dict[str, Any]]:
         return project_approvals(conn, limit)
 
 
-def _session_running(db: str | Path, session_id: str) -> bool:
-    """True while a turn of this session is still in flight (ADR-0023)."""
-    with closing(_connect(db)) as conn:
-        row = conn.execute(
-            "SELECT 1 FROM runs WHERE session_id=? AND status='running' LIMIT 1",
-            (session_id,),
-        ).fetchone()
-    return row is not None
-
-
 def run(db: str | Path, run_id: str) -> dict[str, Any] | None:
     with closing(_connect(db)) as conn:
         return _run_row(conn, run_id)
@@ -446,12 +436,13 @@ def create_app(
 
         @app.post("/api/chat", dependencies=guard, status_code=202)
         def chat_turn(body: ChatRequest) -> dict[str, Any]:
-            if body.session_id and _session_running(db, body.session_id):
+            started = runner.start(body.prompt, body.session_id)
+            if started is None:
                 raise HTTPException(
                     status_code=409,
                     detail="a turn is still running for this session — wait for it",
                 )
-            session_id, run_id = runner.start(body.prompt, body.session_id)
+            session_id, run_id = started
             return {"session_id": session_id, "run_id": run_id}
 
         @app.post("/api/runs/{run_id}/approval", dependencies=guard)
@@ -546,19 +537,20 @@ def create_app(
                 )
             except RiggingError:
                 return _openai_error(400, PUBLIC_MESSAGES["invalid_request"])
-            if _session_running(db, turn.session_id):
+            run_id = bridge.claim(turn)
+            if run_id is None:
                 # The same rule as the page (ADR-0023): two turns of one
                 # conversation cannot interleave into one history.
                 return _openai_error(409, "a turn is still running for this conversation",
                                      "turn_in_progress")
             if body.stream:
                 return StreamingResponse(
-                    bridge.stream(turn, body),
+                    bridge.stream(turn, body, run_id=run_id),
                     media_type="text/event-stream",
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
                 )
             try:
-                return JSONResponse(bridge.complete(turn, body))
+                return JSONResponse(bridge.complete(turn, body, run_id=run_id))
             except TurnFailed:
                 return _openai_error(502, PUBLIC_MESSAGES["run_failed"], "run_failed")
 
