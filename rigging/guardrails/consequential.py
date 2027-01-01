@@ -7,6 +7,8 @@ outright — e.g. refunds above a threshold — before anyone is asked.
 
 from __future__ import annotations
 
+import contextlib
+import math
 from collections.abc import Sequence
 from typing import Any
 
@@ -28,10 +30,23 @@ class ConsequentialActionGuardrail:
     def on_tool_call(self, call: ToolCall, tool: Any) -> Verdict:
         if not getattr(tool, "side_effecting", False):
             return Allow()
-        amount: Any = call.arguments.get(self.amount_arg)
-        if isinstance(amount, (int, float)) and amount > self.max_amount_usd:
+        if self.amount_arg not in call.arguments:
+            return Allow()
+        raw: Any = call.arguments[self.amount_arg]
+        amount: float | None = None
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            amount = float(raw)
+        elif isinstance(raw, str):
+            with contextlib.suppress(ValueError):
+                amount = float(raw)
+        if amount is None or not math.isfinite(amount):
             return Deny(
-                f"{call.name} for {amount} exceeds the autonomous limit "
+                f"{call.name} has a non-numeric {self.amount_arg} ({raw!r}); "
+                f"cannot check the autonomous limit ({self.max_amount_usd})."
+            )
+        if amount > self.max_amount_usd:
+            return Deny(
+                f"{call.name} for {raw} exceeds the autonomous limit "
                 f"({self.max_amount_usd}); escalate to a human instead."
             )
         return Allow()
