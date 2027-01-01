@@ -536,3 +536,82 @@ def test_langfuse_exporter_repeats_trace_attributes_on_every_span():
         assert span.attributes["langfuse.user.id"] == "u_1"
         assert span.attributes["langfuse.trace.metadata.tools_called"] == "refund_order"
     assert child.attributes["gen_ai.tool.name"] == "escalate_to_human"
+
+
+# ------------------------------------------- parallel tool spans (issue #29)
+
+class _TraceSpan:
+    def __init__(self, name, attributes, parent):
+        self.name = name
+        self.attributes = dict(attributes)
+        self.parent = parent
+        self.ended = False
+
+    def set_attribute(self, key, value):
+        self.attributes[key] = value
+
+    def end(self):
+        self.ended = True
+
+
+class _TraceTracer:
+    def __init__(self):
+        self.started: list[_TraceSpan] = []
+
+    def start_span(self, name, context=None, attributes=None):
+        parent = next(iter(context.values()), None) if context else None
+        span = _TraceSpan(name, attributes or {}, parent)
+        self.started.append(span)
+        return span
+
+
+def test_parallel_tool_spans_are_siblings_and_unwind(tmp_path, monkeypatch):
+    """Parallel tool spans must share a parent and leave the stack clean."""
+    import rigging.observability as obs
+
+    exporter = obs.LangfuseExporter(endpoint="http://127.0.0.1:1", public_key="pk",
+                                    secret_key="sk")
+    tracer = _TraceTracer()
+    exporter._tracer = tracer
+    monkeypatch.setitem(obs.EXPORTERS, "console", lambda **kw: exporter)
+    spec = _spec(tmp_path, tools=["sha256_hex"], parallel_tools=True,
+                 observability={"exporters": ["console"]})
+
+    result = run_agent(spec, "hash both", log=EventLog(tmp_path / "p.db"),
+                       client=FakeClient([
+                           {"role": "assistant", "content": "", "tool_calls": [
+                               {"id": "1", "name": "sha256_hex", "arguments": {"text": "a"}},
+                               {"id": "2", "name": "sha256_hex", "arguments": {"text": "b"}}]},
+                           {"role": "assistant", "content": "done"},
+                       ]))
+
+    assert result.status == "ok"
+    assert [s.name for s in tracer.started] == [
+        "invoke_agent", "chat", "execute_tool", "execute_tool", "chat"]
+    root = tracer.started[0]
+    assert tracer.started[1].parent is root
+    assert [s.parent is root for s in tracer.started[2:4]] == [True, True]
+    assert tracer.started[4].parent is root
+    assert all(s.ended for s in tracer.started)
+    assert exporter._stack == []
+
+
+def test_langfuse_end_span_unwinds_out_of_order():
+    """An out-of-order end removes that span, not just the top of the stack."""
+    import rigging.observability as obs
+
+    exporter = obs.LangfuseExporter(endpoint="http://127.0.0.1:1", public_key="pk",
+                                    secret_key="sk")
+    exporter._tracer = _TraceTracer()
+
+    root = exporter.start_span("invoke_agent", {})
+    first = exporter.start_span("execute_tool", {})
+    second = exporter.start_span("execute_tool", {})
+    exporter.end_span(first, {})
+    exporter.end_span(second, {})
+    later = exporter.start_span("chat", {})
+    exporter.end_span(later, {})
+    assert later.parent is root
+    assert exporter._stack == [root]
+    exporter.end_span(root, {})
+    assert exporter._stack == []

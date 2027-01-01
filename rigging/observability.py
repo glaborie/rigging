@@ -155,8 +155,12 @@ class LangfuseExporter:
         for key, value in self._attributes(attributes or {}).items():
             span.set_attribute(key, value)
         span.end()
-        if self._stack and self._stack[-1] is span:
-            self._stack.pop()
+        # Remove by identity, not only from the top: an out-of-order end must
+        # not leave a finished span on the stack to parent later spans.
+        for index, open_span in enumerate(self._stack):
+            if open_span is span:
+                del self._stack[index]
+                break
 
     def close(self) -> None:
         if self._provider is not None:
