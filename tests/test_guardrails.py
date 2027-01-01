@@ -30,15 +30,32 @@ def test_consequential_gate_blocks_large_amounts() -> None:
         side_effecting = True
 
     g = ConsequentialActionGuardrail(max_amount_usd=100)
-    assert isinstance(g.on_tool_call(ToolCall(id="1", name="refund", arguments={"amount": 500}), T()), Deny)
-    assert isinstance(g.on_tool_call(ToolCall(id="1", name="refund", arguments={"amount": 50}), T()), Allow)
+    assert isinstance(
+        g.on_tool_call(ToolCall(id="1", name="refund", arguments={"amount": 500}), T()), Deny
+    )
+    assert isinstance(
+        g.on_tool_call(ToolCall(id="1", name="refund", arguments={"amount": 50}), T()), Allow
+    )
+    assert isinstance(
+        g.on_tool_call(ToolCall(id="1", name="refund", arguments={"amount": "5000"}), T()), Deny
+    )
+    assert isinstance(
+        g.on_tool_call(ToolCall(id="1", name="refund", arguments={"amount": "abc"}), T()), Deny
+    )
+    assert isinstance(
+        g.on_tool_call(ToolCall(id="1", name="refund", arguments={"amount": "50"}), T()), Allow
+    )
+    assert isinstance(g.on_tool_call(ToolCall(id="1", name="refund", arguments={}), T()), Allow)
 
 
 def test_commitment_needs_policy_support() -> None:
     g = CommitmentGuardrail()
     assert isinstance(g.on_output("I will refund the full amount.", []), Deny)
     assert isinstance(
-        g.on_output("I will refund the full amount.", [Message(role="tool", content="Policy: refunds are permitted within 30 days")]),
+        g.on_output(
+            "I will refund the full amount.",
+            [Message(role="tool", content="Policy: refunds are permitted within 30 days")],
+        ),
         Allow,
     )
 
