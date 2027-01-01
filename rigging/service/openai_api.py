@@ -42,6 +42,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from rigging.approvals import AutoDenyApproval
+from rigging.cancel import EventCancellation
 from rigging.errors import RiggingError
 from rigging.events import EventLog
 from rigging.loop import run_agent
@@ -260,15 +261,22 @@ class OpenAIBridge:
             return
 
         events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        cancel = EventCancellation()
+        run: dict[str, str] = {}
 
         def emit(delta: ModelDelta) -> None:
-            if delta.text:
+            if delta.text and not cancel.is_set():
                 events.put(("text", delta.text))
+
+        def on_run(rid: str) -> None:
+            run.setdefault("run_id", rid)
 
         def work() -> None:
             try:
-                events.put(("done", self._turn(turn.prompt, turn.history,
-                                               turn.session_id, emit)))
+                events.put(("done", self._turn(
+                    turn.prompt, turn.history, turn.session_id, emit,
+                    cancel=cancel, on_run=on_run,
+                )))
             except Exception as exc:  # handed to the stream, not raised here
                 events.put(("error", exc))
 
@@ -276,42 +284,59 @@ class OpenAIBridge:
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
-        yield _chunk(completion_id, created, self.model_id,
-                     {"role": "assistant", "content": ""}, None)
-        streamed: list[str] = []
-        while True:
-            kind, value = events.get()
-            if kind == "text":
-                streamed.append(value)
-                yield _chunk(completion_id, created, self.model_id,
-                             {"content": value}, None)
-                continue
-            if kind == "error":
-                # A frame, not a broken connection: the UI shows the reason and
-                # the client is not left waiting for a `[DONE]` that never comes.
-                yield _error_frame(value)
+        finished = False
+        try:
+            yield _chunk(completion_id, created, self.model_id,
+                         {"role": "assistant", "content": ""}, None)
+            streamed: list[str] = []
+            while True:
+                kind, value = events.get()
+                if kind == "text":
+                    streamed.append(value)
+                    yield _chunk(completion_id, created, self.model_id,
+                                 {"content": value}, None)
+                    continue
+                if kind == "error":
+                    finished = True
+                    # A frame, not a broken connection: the UI shows the reason and
+                    # the client is not left waiting for a `[DONE]` that never comes.
+                    yield _error_frame(value)
+                    yield "data: [DONE]\n\n"
+                    return
+                finished = True
+                result: RunResult = value
+                seen = "".join(streamed)
+                if not seen:
+                    # A denial, or a budget-exhausted run whose final answer was a
+                    # non-streamed call: there are no deltas, but there is a reason.
+                    for piece in _pieces(_content(result)):
+                        yield _chunk(completion_id, created, self.model_id,
+                                     {"content": piece}, None)
+                elif result.output and result.output != seen:
+                    # The budget-exhausted final answer is a second, non-streamed model
+                    # call. It is the authoritative output, so deliver it even though
+                    # the narration before it already went out.
+                    for piece in _pieces(result.output):
+                        yield _chunk(completion_id, created, self.model_id,
+                                     {"content": piece}, None)
+                yield _final_chunk(completion_id, created, self.model_id, result)
+                if include_usage:
+                    yield _usage_chunk(completion_id, created, self.model_id, result)
                 yield "data: [DONE]\n\n"
                 return
-            result: RunResult = value
-            seen = "".join(streamed)
-            if not seen:
-                # A denial, or a budget-exhausted run whose final answer was a
-                # non-streamed call: there are no deltas, but there is a reason.
-                for piece in _pieces(_content(result)):
-                    yield _chunk(completion_id, created, self.model_id,
-                                 {"content": piece}, None)
-            elif result.output and result.output != seen:
-                # The budget-exhausted final answer is a second, non-streamed model
-                # call. It is the authoritative output, so deliver it even though
-                # the narration before it already went out.
-                for piece in _pieces(result.output):
-                    yield _chunk(completion_id, created, self.model_id,
-                                 {"content": piece}, None)
-            yield _final_chunk(completion_id, created, self.model_id, result)
-            if include_usage:
-                yield _usage_chunk(completion_id, created, self.model_id, result)
-            yield "data: [DONE]\n\n"
-            return
+        finally:
+            if not finished:
+                # The client went away: stop at the next step boundary and record
+                # why in the log (ADR-0030).
+                cancel.set()
+                rid = run.get("run_id")
+                if rid is not None:
+                    log = EventLog(self.db)
+                    try:
+                        log.request_cancel(rid, reason="client disconnected",
+                                           by="openai_api")
+                    finally:
+                        log.close()
 
     def _buffered_stream(self, turn: PreparedTurn, include_usage: bool) -> Iterator[str]:
         """Run first, then stream the answer the guardrails approved."""
@@ -336,7 +361,9 @@ class OpenAIBridge:
     # --------------------------------------------------------------------- turn
 
     def _turn(self, prompt: str, history: list[Message], session_id: str,
-              stream: Callable[[ModelDelta], None] | None = None) -> RunResult:
+              stream: Callable[[ModelDelta], None] | None = None, *,
+              cancel: Any = None,
+              on_run: Callable[[str], None] | None = None) -> RunResult:
         log = EventLog(self.db)
         try:
             sid = log.start_session(session_id, title=self.spec.name,
@@ -347,6 +374,11 @@ class OpenAIBridge:
             # idempotent: `run_agent` confirms this id rather than opening another.
             run_id = log.start_run(session_id=sid, spec_hash=self.spec.spec_hash,
                                    model=self.spec.model)
+            if on_run is not None:
+                on_run(run_id)
+            if cancel is not None and cancel.is_set():
+                log.request_cancel(run_id, reason="client disconnected",
+                                   by="openai_api")
             try:
                 result = run_agent(
                     self.spec, prompt, log=log, session_id=sid, history=history,
@@ -359,7 +391,7 @@ class OpenAIBridge:
                               if self.spec.approval.policy in ("cli", "deferred")
                               else None),
                     client=self._client_factory(), registry=self._registry,
-                    stream=stream, run_id=run_id,
+                    stream=stream, run_id=run_id, cancel=cancel,
                 )
             except Exception as exc:
                 log.append(run_id, "error", {"error": f"{type(exc).__name__}: {exc}"})
