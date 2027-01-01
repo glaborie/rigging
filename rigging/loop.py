@@ -34,6 +34,7 @@ from rigging.events import EventLog
 from rigging.manifest import AgentSpec
 from rigging.pricing import PriceTable
 from rigging.protocols import Allow, Deny, Transform, Verdict
+from rigging.redact import redact_value
 from rigging.registry import DEFAULT_REGISTRY, Registry
 from rigging.skills import FilesystemSkillResolver
 from rigging.types import (
@@ -807,10 +808,11 @@ class _Suspended(Exception):
 
 
 def _arguments_digest(arguments: dict[str, Any]) -> str:
-    """What an approval is bound to: the proposed arguments, canonically encoded.
+    """What an approval is bound to: the stored arguments, canonically encoded.
 
-    Resume recomputes this and refuses on a mismatch, so editing the stored
-    request cannot turn one approval into another (ADR-0029).
+    Resume recomputes this over the redacted `approval_pending` payload and
+    refuses on a mismatch, so editing the stored request cannot turn one
+    approval into another (ADR-0029).
     """
     import hashlib
 
@@ -834,16 +836,20 @@ def _pending_result(log: EventLog, run_id: str, pending: PendingApproval) -> Run
 def _suspend(log: EventLog, run_id: str, call: ToolCall, reason: str) -> _Suspended:
     """Record the question and stop; the tool has not run and will not, here."""
     now = time.time()
+    # Both the digest and the stored question use the post-redaction arguments,
+    # which is what resume reads back and executes (ADR-0029).
+    arguments = redact_value(dict(call.arguments))
+    assert isinstance(arguments, dict)
     pending = PendingApproval(
         approval_id=f"ap_{uuid.uuid4().hex[:12]}",
         run_id=run_id,
         call_id=call.id,
         tool=call.name,
-        arguments=dict(call.arguments),
+        arguments=arguments,
         reason=reason,
         created_at=now,
         expires_at=now + settings.approval_ttl_s,
-        arguments_sha256=_arguments_digest(call.arguments),
+        arguments_sha256=_arguments_digest(arguments),
     )
     log.append(run_id, "approval_pending", pending.model_dump())
     return _Suspended(pending)
