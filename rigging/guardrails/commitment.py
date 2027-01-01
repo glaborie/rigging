@@ -19,7 +19,12 @@ COMMITMENT = re.compile(
     r"|(refund|waive|credit|discount|compensat\w+) (is|has been) (approved|issued|processed))\b",
     re.IGNORECASE,
 )
-PERMISSION = re.compile(r"\b(policy|entitled|within|eligible|permitted|allowed)\b", re.IGNORECASE)
+PERMISSION = re.compile(
+    r"\b(entitled|eligible|permitted|allowed)\b|\bwithin \d+ (calendar )?days?\b"
+    r"|\bmay (request|keep|return|refund|receive)\b",
+    re.IGNORECASE,
+)
+NO_MATCH = "No policy passages matched."
 
 
 class CommitmentGuardrail:
@@ -39,7 +44,10 @@ class CommitmentGuardrail:
         match = COMMITMENT.search(text)
         if not match:
             return Allow()
-        corpus = "\n".join(m.content for m in messages if m.role in ("tool", "system"))
+        corpus = "\n".join(
+            m.content for m in messages
+            if m.role == "tool" and not m.is_error and not m.content.startswith(NO_MATCH)
+        )
         if PERMISSION.search(corpus):
             return Allow()
         return Deny(

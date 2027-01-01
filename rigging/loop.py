@@ -34,6 +34,7 @@ from rigging.events import EventLog
 from rigging.manifest import AgentSpec
 from rigging.pricing import PriceTable
 from rigging.protocols import Allow, Deny, Transform, Verdict
+from rigging.redact import redact_text
 from rigging.registry import DEFAULT_REGISTRY, Registry
 from rigging.skills import FilesystemSkillResolver
 from rigging.types import (
@@ -87,8 +88,9 @@ def _end_span(agent: Assembled, spans: Any, attributes: dict[str, Any]) -> None:
             continue
 
 
-def _content(spec: AgentSpec, *, input_value: Any = None,
-             output_value: Any = None) -> dict[str, Any]:
+def _content(
+    spec: AgentSpec, *, input_value: Any = None, output_value: Any = None
+) -> dict[str, Any]:
     """Langfuse reads observation content from these JSON-string attributes.
 
     `langfuse.observation.input` / `.output` are what fill the observation
@@ -174,7 +176,9 @@ def _sub_env(value: Any) -> Any:
     import re as _re
 
     if isinstance(value, str):
-        return _re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: os.environ.get(m.group(1), ""), value)
+        return _re.sub(
+            r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: os.environ.get(m.group(1), ""), value
+        )
     return value
 
 
@@ -184,8 +188,7 @@ def _coerce_tool(obj: Any) -> Any:
     return obj if hasattr(obj, "run") else FunctionTool(obj)
 
 
-def _instantiate_guardrail(obj: Any, config: dict[str, Any],
-                           session: str | None = None) -> Any:
+def _instantiate_guardrail(obj: Any, config: dict[str, Any], session: str | None = None) -> Any:
     """Construct a guardrail, giving session-scoped ones the run's session (ADR-0026).
 
     A guardrail opts in by setting `wants_session = True`; it then receives
@@ -199,20 +202,37 @@ def _instantiate_guardrail(obj: Any, config: dict[str, Any],
 
 
 #: The demo capability pack is imported only when a manifest names one of these.
-_DEMO_TOOL_NAMES = frozenset({
-    "lookup_order", "search_catalogue", "check_pricing", "refund_order", "notify_customer",
-    "add_to_basket", "view_basket", "update_basket_item", "clear_basket", "submit_basket",
-})
+_DEMO_TOOL_NAMES = frozenset(
+    {
+        "lookup_order",
+        "search_catalogue",
+        "check_pricing",
+        "refund_order",
+        "notify_customer",
+        "add_to_basket",
+        "view_basket",
+        "update_basket_item",
+        "clear_basket",
+        "submit_basket",
+    }
+)
 
 
-def assemble(spec: AgentSpec, *, registry: Registry | None = None, client: Any = None,
-             prices: PriceTable | None = None, session_id: str | None = None) -> Assembled:
+def assemble(
+    spec: AgentSpec,
+    *,
+    registry: Registry | None = None,
+    client: Any = None,
+    prices: PriceTable | None = None,
+    session_id: str | None = None,
+) -> Assembled:
     if registry is None:
         # The default registry is populated by the built-in capability packs at
         # import; third-party entry points are discovered (ADR-0003).
         import rigging.guardrails
         import rigging.retriever
         import rigging.tools.core
+
         if _DEMO_TOOL_NAMES.intersection(spec.tools):
             import rigging.tools.demo  # noqa: F401  (demo pack, registered on demand)
         registry = DEFAULT_REGISTRY
@@ -221,15 +241,19 @@ def assemble(spec: AgentSpec, *, registry: Registry | None = None, client: Any =
         discovered = registry.discover_entry_points()
         if discovered:
             import sys as _sys
+
             print(f"  discovered: {', '.join(discovered)}", file=_sys.stderr)
 
     if client is None:
         from rigging.client.openai_compat import OpenAICompatClient
 
         profile = settings.profile(spec.credential_profile)
-        client = OpenAICompatClient(profile.base_url, profile.api_key,
-                                    timeout=settings.request_timeout_s,
-                                    max_retries=settings.max_retries)
+        client = OpenAICompatClient(
+            profile.base_url,
+            profile.api_key,
+            timeout=settings.request_timeout_s,
+            max_retries=settings.max_retries,
+        )
 
     fabricated = {"escalate_to_human", "search_policies", "load_skill"}
     mcp_prefixes = tuple(f"{s.name}__" for s in spec.mcp_servers)
@@ -242,7 +266,12 @@ def assemble(spec: AgentSpec, *, registry: Registry | None = None, client: Any =
 
         tools.extend(collect(spec.mcp_servers, allow=mcp_names or None))
 
-    guardrails: dict[str, list[Any]] = {"on_input": [], "on_tool_call": [], "on_tool_result": [], "on_output": []}
+    guardrails: dict[str, list[Any]] = {
+        "on_input": [],
+        "on_tool_call": [],
+        "on_tool_result": [],
+        "on_output": [],
+    }
     # One instance per manifest, shared across hooks: a stateful guardrail (the
     # sentinel map, ADR-0025) must see the same object on all four hooks. Two
     # different configs for one name are a manifest error, not a silent override.
@@ -259,7 +288,8 @@ def assemble(spec: AgentSpec, *, registry: Registry | None = None, client: Any =
             configs[ref.name] = config_key
             if ref.name not in built:
                 built[ref.name] = _instantiate_guardrail(
-                    registry.get("guardrail", ref.name), ref.config, session_id)
+                    registry.get("guardrail", ref.name), ref.config, session_id
+                )
             impl = built[ref.name]
             declared = tuple(getattr(impl, "hooks", ()))
             if hook not in declared:
@@ -275,7 +305,11 @@ def assemble(spec: AgentSpec, *, registry: Registry | None = None, client: Any =
 
         from rigging.tools.builtin import make_load_skill_tool
 
-        skills_dir = (Path(spec.source_path).parent / spec.skills_dir) if spec.source_path else Path(spec.skills_dir)
+        skills_dir = (
+            (Path(spec.source_path).parent / spec.skills_dir)
+            if spec.source_path
+            else Path(spec.skills_dir)
+        )
         skills = FilesystemSkillResolver(skills_dir)
         known = {m.name for m in skills.discover()}
         missing = [s for s in spec.skills if s not in known]
@@ -290,7 +324,12 @@ def assemble(spec: AgentSpec, *, registry: Registry | None = None, client: Any =
 
         options = {k: _sub_env(v) for k, v in spec.retriever.options.items()}
         if spec.retriever.name == "fts5":
-            options.setdefault("path", (_Path(spec.source_path).parent / "demo.db") if spec.source_path else _Path("demo.db"))
+            options.setdefault(
+                "path",
+                (_Path(spec.source_path).parent / "demo.db")
+                if spec.source_path
+                else _Path("demo.db"),
+            )
         retriever = registry.get("retriever", spec.retriever.name)(**options)
         tools.append(make_search_tool(retriever))
 
@@ -306,10 +345,12 @@ def assemble(spec: AgentSpec, *, registry: Registry | None = None, client: Any =
         "deferred": DeferredApproval,
     }[spec.approval.policy]()
     if spec.approval.side_effecting_tools:
+        by_name = {t.name: t for t in tools}
+        unknown = [n for n in spec.approval.side_effecting_tools if n not in by_name]
+        if unknown:
+            raise CapabilityNotFound("tool", unknown, sorted(by_name))
         for name in spec.approval.side_effecting_tools:
-            for t in tools:
-                if t.name == name:
-                    t.side_effecting = True
+            by_name[name].side_effecting = True
 
     exporters: list[Any] = []
     for ref in spec.observability.exporters:
@@ -322,13 +363,20 @@ def assemble(spec: AgentSpec, *, registry: Registry | None = None, client: Any =
             raise CapabilityNotFound("exporter", [name], sorted(EXPORTERS))
         exporters.append(factory(**opts))
 
-    return Assembled(spec=spec, client=client, tools=tools, guardrails=guardrails,
-                     skills=skills, approval=approval,
-                     prices=prices or PriceTable.load(settings.prices_file),
-                     exporters=exporters)
+    return Assembled(
+        spec=spec,
+        client=client,
+        tools=tools,
+        guardrails=guardrails,
+        skills=skills,
+        approval=approval,
+        prices=prices or PriceTable.load(settings.prices_file),
+        exporters=exporters,
+    )
 
 
 # --------------------------------------------------------------------------- chain
+
 
 def _apply(hook: str, chain: Sequence[Any], *args: Any) -> tuple[Verdict, list[dict[str, Any]]]:
     """Run a guardrail chain. First Deny wins; Transform threads through.
@@ -359,7 +407,9 @@ def _apply(hook: str, chain: Sequence[Any], *args: Any) -> tuple[Verdict, list[d
 def _apply_transform(hook: str, current: list[Any], value: Any) -> list[Any]:
     if hook == "on_input":
         messages = current[0]
-        replacement = value if isinstance(value, Message) else Message(role="user", content=str(value))
+        replacement = (
+            value if isinstance(value, Message) else Message(role="user", content=str(value))
+        )
         if isinstance(messages, (list, tuple)):
             current[0] = [replacement, *messages[1:]]
         else:
@@ -396,9 +446,15 @@ def _hook_payload(hook: str, current: list[Any]) -> Any:
 
 # --------------------------------------------------------------------------- run
 
-def _run_hooks(agent: Assembled, log: EventLog, run_id: str, root: dict[str, Any],
-               used_tools: set[str], owns_log: bool
-               ) -> tuple[Callable[..., None], Callable[[RunResult], RunResult]]:
+
+def _run_hooks(
+    agent: Assembled,
+    log: EventLog,
+    run_id: str,
+    root: dict[str, Any],
+    used_tools: set[str],
+    owns_log: bool,
+) -> tuple[Callable[..., None], Callable[[RunResult], RunResult]]:
     """`run_finished` and close-on-every-exit, shared by run and resume.
 
     A resumed run must end its row, its span and its exporters exactly the same
@@ -424,15 +480,19 @@ def _run_hooks(agent: Assembled, log: EventLog, run_id: str, root: dict[str, Any
         finish(result.status, **({"error": result.error} if result.error else {}))
         log.finish_run(run_id, result.status)
         if root["span"] is not None and not root["ended"]:
-            _end_span(agent, root["span"], {
-                "rigging.status": result.status,
-                "rigging.steps": result.steps,
-                "gen_ai.usage.input_tokens": result.usage.input_tokens,
-                "gen_ai.usage.output_tokens": result.usage.output_tokens,
-                "rigging.cost_usd": result.cost_usd,
-                **_tool_attributes(used_tools),
-                **_content(agent.spec, output_value=result.output),
-            })
+            _end_span(
+                agent,
+                root["span"],
+                {
+                    "rigging.status": result.status,
+                    "rigging.steps": result.steps,
+                    "gen_ai.usage.input_tokens": result.usage.input_tokens,
+                    "gen_ai.usage.output_tokens": result.usage.output_tokens,
+                    "rigging.cost_usd": result.cost_usd,
+                    **_tool_attributes(used_tools),
+                    **_content(agent.spec, output_value=result.output),
+                },
+            )
             root["ended"] = True
         for exporter in agent.exporters:
             try:
@@ -446,9 +506,17 @@ def _run_hooks(agent: Assembled, log: EventLog, run_id: str, root: dict[str, Any
     return finish, close_and
 
 
-def _attach_subagents(agent: Assembled, spec: AgentSpec, log: EventLog, session_id: str,
-                      run_id: str, *, registry: Registry | None, client: Any,
-                      depth: int) -> None:
+def _attach_subagents(
+    agent: Assembled,
+    spec: AgentSpec,
+    log: EventLog,
+    session_id: str,
+    run_id: str,
+    *,
+    registry: Registry | None,
+    client: Any,
+    depth: int,
+) -> None:
     """`spawn_<name>` tools are per run, so both run and resume must add them."""
     if not spec.subagents:
         return
@@ -457,10 +525,16 @@ def _attach_subagents(agent: Assembled, spec: AgentSpec, log: EventLog, session_
     declared = {t.name for t in agent.tools}
     for ref in spec.subagents:
         tool = make_spawn_tool(
-            ref=ref, child=resolve_child(spec, ref),
-            log=log, session_id=session_id, run_id=run_id, depth=depth,
-            registry=registry, client=client,
-            approval=agent.approval, prices=agent.prices,
+            ref=ref,
+            child=resolve_child(spec, ref),
+            log=log,
+            session_id=session_id,
+            run_id=run_id,
+            depth=depth,
+            registry=registry,
+            client=client,
+            approval=agent.approval,
+            prices=agent.prices,
         )
         if tool.name in declared:
             raise ManifestError(
@@ -470,16 +544,24 @@ def _attach_subagents(agent: Assembled, spec: AgentSpec, log: EventLog, session_
         agent.tools.append(tool)
 
 
-def run_agent(spec: AgentSpec, prompt: str, *, registry: Registry | None = None, client: Any = None,
-              log: EventLog | None = None, session_id: str | None = None,
-              stream: Callable[[ModelDelta], None] | None = None,
-              approval: Any = None, prices: PriceTable | None = None,
-              history: list[Message] | None = None,
-              parent_run_id: str | None = None, depth: int = 0,
-              run_id: str | None = None,
-              cancel: Any = None) -> RunResult:
-    agent = assemble(spec, registry=registry, client=client, prices=prices,
-                     session_id=session_id)
+def run_agent(
+    spec: AgentSpec,
+    prompt: str,
+    *,
+    registry: Registry | None = None,
+    client: Any = None,
+    log: EventLog | None = None,
+    session_id: str | None = None,
+    stream: Callable[[ModelDelta], None] | None = None,
+    approval: Any = None,
+    prices: PriceTable | None = None,
+    history: list[Message] | None = None,
+    parent_run_id: str | None = None,
+    depth: int = 0,
+    run_id: str | None = None,
+    cancel: Any = None,
+) -> RunResult:
+    agent = assemble(spec, registry=registry, client=client, prices=prices, session_id=session_id)
     if approval is not None:
         agent.approval = approval
 
@@ -492,8 +574,13 @@ def run_agent(spec: AgentSpec, prompt: str, *, registry: Registry | None = None,
     owns_log = log is None
     log = log or EventLog(settings.db_path)
     session_id = log.start_session(session_id, title=spec.name, spec_hash=spec.spec_hash)
-    run_id = log.start_run(session_id=session_id, spec_hash=spec.spec_hash, model=spec.model,
-                           parent_run_id=parent_run_id, run_id=run_id)
+    run_id = log.start_run(
+        session_id=session_id,
+        spec_hash=spec.spec_hash,
+        model=spec.model,
+        parent_run_id=parent_run_id,
+        run_id=run_id,
+    )
     ctx = RunContext(session_id=session_id, run_id=run_id)
     _finish, _close_and = _run_hooks(agent, log, run_id, root, used_tools, owns_log)
 
@@ -546,13 +633,24 @@ def run_agent(spec: AgentSpec, prompt: str, *, registry: Registry | None = None,
         raise
 
 
-def _drive(*, agent: Assembled, spec: AgentSpec, log: EventLog, run_id: str,
-           ctx: RunContext, messages: list[Message], usage: Usage, started: float,
-           first_step: int, stream: Callable[[ModelDelta], None] | None,
-           root: dict[str, Any], used_tools: set[str],
-           finish: Callable[..., None],
-           close_and: Callable[[RunResult], RunResult],
-           cancel: Any = None) -> RunResult:
+def _drive(
+    *,
+    agent: Assembled,
+    spec: AgentSpec,
+    log: EventLog,
+    run_id: str,
+    ctx: RunContext,
+    messages: list[Message],
+    usage: Usage,
+    started: float,
+    first_step: int,
+    stream: Callable[[ModelDelta], None] | None,
+    root: dict[str, Any],
+    used_tools: set[str],
+    finish: Callable[..., None],
+    close_and: Callable[[RunResult], RunResult],
+    cancel: Any = None,
+) -> RunResult:
     """The step engine: model, tools, budgets, final answer (ADR-0029).
 
     Shared by `run_agent` (first_step=1) and `resume_run` (the step after the
@@ -575,50 +673,79 @@ def _drive(*, agent: Assembled, spec: AgentSpec, log: EventLog, run_id: str,
             cancelled_at = step
             break
         reason = _check_budget(spec, usage, started, agent.prices)
-        log.append(run_id, "budget_check", {"step": step, "usage": usage.model_dump(), "blocked": reason})
+        log.append(
+            run_id, "budget_check", {"step": step, "usage": usage.model_dump(), "blocked": reason}
+        )
         if reason:
             exhausted = reason
             break
 
-        call_span = _span(agent, "chat", {
-            "langfuse.observation.type": "generation",
-            "gen_ai.operation.name": "chat",
-            "gen_ai.request.model": spec.model,
-            "gen_ai.request.max_tokens": spec.limits.max_tokens,
-            "rigging.step": step,
-            **_content(spec, input_value=[
-                {"role": m.role, "content": m.content} for m in messages
-            ]),
-        })
+        call_span = _span(
+            agent,
+            "chat",
+            {
+                "langfuse.observation.type": "generation",
+                "gen_ai.operation.name": "chat",
+                "gen_ai.request.model": spec.model,
+                "gen_ai.request.max_tokens": spec.limits.max_tokens,
+                "rigging.step": step,
+                **_content(
+                    spec, input_value=[{"role": m.role, "content": m.content} for m in messages]
+                ),
+            },
+        )
         request = ModelRequest(model=spec.model, messages=messages, tools=wire)
-        log.append(run_id, "model_request", {"model": spec.model, "messages": len(messages), "tools": list(tools)})
+        log.append(
+            run_id,
+            "model_request",
+            {"model": spec.model, "messages": len(messages), "tools": list(tools)},
+        )
         try:
-            response = agent.client.complete(request) if stream is None else _streaming_call(agent, request, log, run_id, stream)
+            response = (
+                agent.client.complete(request)
+                if stream is None
+                else _streaming_call(agent, request, log, run_id, stream)
+            )
         except Exception as exc:  # a gateway failure is a run outcome, not a crash
             error = f"{type(exc).__name__}: {exc}"
             log.append(run_id, "error", {"stage": "model_request", "step": step, "error": error})
             _end_span(agent, call_span, {"rigging.status": "error", "rigging.error": error})
-            return close_and(RunResult(run_id=run_id, status="error", usage=usage,
-                                        steps=step, error=error,
-                                        cost_usd=agent.prices.cost(spec.model, usage)))
+            return close_and(
+                RunResult(
+                    run_id=run_id,
+                    status="error",
+                    usage=usage,
+                    steps=step,
+                    error=error,
+                    cost_usd=agent.prices.cost(spec.model, usage),
+                )
+            )
 
         usage = usage + response.usage
         last = response
-        _end_span(agent, call_span, {
-            "gen_ai.response.model": response.model or spec.model,
-            "gen_ai.usage.input_tokens": response.usage.input_tokens,
-            "gen_ai.usage.output_tokens": response.usage.output_tokens,
-            "gen_ai.response.finish_reason": response.finish_reason,
-            "rigging.tool_calls": len(response.tool_calls),
-            **_content(spec, output_value=_generation_output(response)),
-        })
-        log.append(run_id, "model_response", {
-            "content": response.message.content,
-            "reasoning": response.message.reasoning,
-            "tool_calls": [c.model_dump() for c in response.tool_calls],
-            "usage": response.usage.model_dump(),
-            "finish_reason": response.finish_reason,
-        })
+        _end_span(
+            agent,
+            call_span,
+            {
+                "gen_ai.response.model": response.model or spec.model,
+                "gen_ai.usage.input_tokens": response.usage.input_tokens,
+                "gen_ai.usage.output_tokens": response.usage.output_tokens,
+                "gen_ai.response.finish_reason": response.finish_reason,
+                "rigging.tool_calls": len(response.tool_calls),
+                **_content(spec, output_value=_generation_output(response)),
+            },
+        )
+        log.append(
+            run_id,
+            "model_response",
+            {
+                "content": response.message.content,
+                "reasoning": response.message.reasoning,
+                "tool_calls": [c.model_dump() for c in response.tool_calls],
+                "usage": response.usage.model_dump(),
+                "finish_reason": response.finish_reason,
+            },
+        )
         messages.append(response.message)
 
         if not response.tool_calls and not (response.message.content or "").strip():
@@ -626,17 +753,27 @@ def _drive(*, agent: Assembled, spec: AgentSpec, log: EventLog, run_id: str,
             # tokens were spent but there is nothing to show the user. Ask once
             # for a real answer; a second empty completion is a structured
             # failure, never a success with an empty output.
-            log.append(run_id, "error", {"stage": "empty_answer", "step": step,
-                                         "error": "the model returned no text"})
+            log.append(
+                run_id,
+                "error",
+                {"stage": "empty_answer", "step": step, "error": "the model returned no text"},
+            )
             final = _final_answer(agent, spec, messages, log, run_id, nudge=_EMPTY_NUDGE)
             if final is not None:
                 usage = usage + final.usage
             if final is None or not (final.message.content or "").strip():
                 error = "the model returned an empty answer twice"
                 log.append(run_id, "error", {"stage": "empty_answer", "error": error})
-                return close_and(RunResult(run_id=run_id, status="error", usage=usage,
-                                            steps=step, error=error,
-                                            cost_usd=agent.prices.cost(spec.model, usage)))
+                return close_and(
+                    RunResult(
+                        run_id=run_id,
+                        status="error",
+                        usage=usage,
+                        steps=step,
+                        error=error,
+                        cost_usd=agent.prices.cost(spec.model, usage),
+                    )
+                )
             last = final
             break
 
@@ -653,15 +790,20 @@ def _drive(*, agent: Assembled, spec: AgentSpec, log: EventLog, run_id: str,
         # either way, so an eval can tell a parallel batch from a serial one
         # (ADR-0022); a single call is not a batch.
         if len(response.tool_calls) > 1:
-            log.append(run_id, "tool_batch", {
-                "parallel": bool(spec.parallel_tools),
-                "calls": [c.name for c in response.tool_calls],
-            })
+            log.append(
+                run_id,
+                "tool_batch",
+                {
+                    "parallel": bool(spec.parallel_tools),
+                    "calls": [c.name for c in response.tool_calls],
+                },
+            )
         used_tools.update(c.name for c in response.tool_calls)
 
         if spec.parallel_tools and len(response.tool_calls) > 1:
-            messages.extend(_execute_calls_parallel(response.tool_calls, tools, agent, log,
-                                                    run_id, ctx))
+            messages.extend(
+                _execute_calls_parallel(response.tool_calls, tools, agent, log, run_id, ctx)
+            )
         else:
             for call in response.tool_calls:
                 messages.append(_execute_call(call, tools, agent, log, run_id, ctx))
@@ -675,19 +817,32 @@ def _drive(*, agent: Assembled, spec: AgentSpec, log: EventLog, run_id: str,
         exhausted = "max_steps"
 
     if cancelled_at is not None:
-        return _finish_cancelled(agent, log, run_id, finish, close_and,
-                                 step=cancelled_at,
-                                 output=(last.message.content if last else ""),
-                                 usage=usage)
+        return _finish_cancelled(
+            agent,
+            log,
+            run_id,
+            finish,
+            close_and,
+            step=cancelled_at,
+            output=(last.message.content if last else ""),
+            usage=usage,
+        )
 
     # ---- final answer
     if exhausted:
         log.append(run_id, "budget_check", {"exhausted": exhausted})
         final = _final_answer(agent, spec, messages, log, run_id)
         if final is None:
-            return close_and(RunResult(run_id=run_id, status="budget_exhausted", usage=usage,
-                                        steps=spec.limits.max_steps, error=exhausted,
-                                        cost_usd=agent.prices.cost(spec.model, usage)))
+            return close_and(
+                RunResult(
+                    run_id=run_id,
+                    status="budget_exhausted",
+                    usage=usage,
+                    steps=spec.limits.max_steps,
+                    error=exhausted,
+                    cost_usd=agent.prices.cost(spec.model, usage),
+                )
+            )
         # The final answer is a real model call: its tokens are part of the run,
         # and the event log already has them. Leaving them out made RunResult
         # disagree with EventLog.usage() and under-report cost.
@@ -695,35 +850,53 @@ def _drive(*, agent: Assembled, spec: AgentSpec, log: EventLog, run_id: str,
         if not (final.message.content or "").strip():
             error = f"{exhausted}; the final answer was empty"
             log.append(run_id, "error", {"stage": "final_answer", "error": error})
-            return close_and(RunResult(run_id=run_id, status="budget_exhausted", usage=usage,
-                                        steps=spec.limits.max_steps, error=error,
-                                        cost_usd=agent.prices.cost(spec.model, usage)))
+            return close_and(
+                RunResult(
+                    run_id=run_id,
+                    status="budget_exhausted",
+                    usage=usage,
+                    steps=spec.limits.max_steps,
+                    error=error,
+                    cost_usd=agent.prices.cost(spec.model, usage),
+                )
+            )
         last = final
 
     output = last.message.content if last else ""
     out_verdict, out_notes = _apply("on_output", agent.guardrails["on_output"], output, messages)
     log.append(run_id, "output_verdict", {"checks": out_notes})
     if isinstance(out_verdict, Deny):
-        return close_and(RunResult(run_id=run_id, status="denied", usage=usage,
-                                    error=out_verdict.reason))
+        return close_and(
+            RunResult(run_id=run_id, status="denied", usage=usage, error=out_verdict.reason)
+        )
     if isinstance(out_verdict, Transform):
         output = out_verdict.value
 
-    _end_span(agent, root_span, {
-        "gen_ai.usage.input_tokens": usage.input_tokens,
-        "gen_ai.usage.output_tokens": usage.output_tokens,
-        "rigging.status": "ok",
-        "rigging.steps": step,
-        "rigging.handoff": bool(agent.handoff),
-        "rigging.cost_usd": agent.prices.cost(spec.model, usage),
-        **_tool_attributes(used_tools),
-        **_content(spec, output_value=output),
-    })
+    _end_span(
+        agent,
+        root_span,
+        {
+            "gen_ai.usage.input_tokens": usage.input_tokens,
+            "gen_ai.usage.output_tokens": usage.output_tokens,
+            "rigging.status": "ok",
+            "rigging.steps": step,
+            "rigging.handoff": bool(agent.handoff),
+            "rigging.cost_usd": agent.prices.cost(spec.model, usage),
+            **_tool_attributes(used_tools),
+            **_content(spec, output_value=output),
+        },
+    )
     root["ended"] = True
     finish("ok", content_chars=len(output))
-    result = RunResult(run_id=run_id, status="ok", output=output, usage=usage,
-                       steps=step if not exhausted else spec.limits.max_steps,
-                       cost_usd=agent.prices.cost(spec.model, usage), handoff=agent.handoff)
+    result = RunResult(
+        run_id=run_id,
+        status="ok",
+        output=output,
+        usage=usage,
+        steps=step if not exhausted else spec.limits.max_steps,
+        cost_usd=agent.prices.cost(spec.model, usage),
+        handoff=agent.handoff,
+    )
     result.history = messages  # chat REPL only; excluded from --json
     return close_and(result)
 
@@ -755,10 +928,17 @@ def _cancel_reason(log: EventLog, run_id: str) -> str:
     return str(event.get("reason") or "stop requested")
 
 
-def _finish_cancelled(agent: Assembled, log: EventLog, run_id: str,
-                      finish: Callable[..., None],
-                      close_and: Callable[[RunResult], RunResult], *,
-                      step: int, output: str, usage: Usage) -> RunResult:
+def _finish_cancelled(
+    agent: Assembled,
+    log: EventLog,
+    run_id: str,
+    finish: Callable[..., None],
+    close_and: Callable[[RunResult], RunResult],
+    *,
+    step: int,
+    output: str,
+    usage: Usage,
+) -> RunResult:
     """End a stopped run: the partial answer is kept, nothing further runs.
 
     `on_output` does not run here on purpose. With streaming the text has already
@@ -767,13 +947,25 @@ def _finish_cancelled(agent: Assembled, log: EventLog, run_id: str,
     backends see the same exit as every other status (ADR-0030).
     """
     finish("cancelled", reason=_cancel_reason(log, run_id), step=step)
-    return close_and(RunResult(run_id=run_id, status="cancelled", output=output,
-                               usage=usage, steps=step,
-                               cost_usd=agent.prices.cost(agent.spec.model, usage)))
+    return close_and(
+        RunResult(
+            run_id=run_id,
+            status="cancelled",
+            output=output,
+            usage=usage,
+            steps=step,
+            cost_usd=agent.prices.cost(agent.spec.model, usage),
+        )
+    )
 
 
-def _streaming_call(agent: Assembled, request: ModelRequest, log: EventLog, run_id: str,
-                    stream: Callable[[ModelDelta], None]) -> ModelResponse:
+def _streaming_call(
+    agent: Assembled,
+    request: ModelRequest,
+    log: EventLog,
+    run_id: str,
+    stream: Callable[[ModelDelta], None],
+) -> ModelResponse:
     """Stream to the caller and accumulate the same way `complete()` does."""
     from rigging.client.openai_compat import accumulate
 
@@ -825,14 +1017,22 @@ def _arguments_digest(arguments: dict[str, Any]) -> str:
 
 def _model_steps(log: EventLog, run_id: str) -> int:
     """How many model calls a run made, ignoring the tools-disabled final answer."""
-    return sum(1 for ev in log.events(run_id, type_="model_request")
-               if not ev["payload"].get("final_answer"))
+    return sum(
+        1
+        for ev in log.events(run_id, type_="model_request")
+        if not ev["payload"].get("final_answer")
+    )
 
 
 def _pending_result(log: EventLog, run_id: str, pending: PendingApproval) -> RunResult:
     """A suspended run: nothing executed, one question open (ADR-0029)."""
-    return RunResult(run_id=run_id, status="pending_approval", usage=log.usage(run_id),
-                     steps=_model_steps(log, run_id), pending=pending)
+    return RunResult(
+        run_id=run_id,
+        status="pending_approval",
+        usage=log.usage(run_id),
+        steps=_model_steps(log, run_id),
+        pending=pending,
+    )
 
 
 def _suspend(log: EventLog, run_id: str, call: ToolCall, reason: str) -> _Suspended:
@@ -853,22 +1053,37 @@ def _suspend(log: EventLog, run_id: str, call: ToolCall, reason: str) -> _Suspen
     return _Suspended(pending)
 
 
-def _prepare_call(call: ToolCall, tools: dict[str, Any], agent: Assembled, log: EventLog,
-                  run_id: str) -> tuple[_CallJob, ToolResult | None]:
-    """Everything that must happen serially: event, span, guardrails, approval."""
-    log.append(run_id, "tool_call", call.model_dump())
-    tool_span = _span(agent, "execute_tool", {
+def _start_tool_span(agent: Assembled, call: ToolCall, tool: Any, *,
+                     resumed: bool = False) -> Any:
+    """Open the `execute_tool` span for a call that is about to be prepared."""
+    attributes: dict[str, Any] = {
         "langfuse.observation.type": "tool",
         "gen_ai.operation.name": "execute_tool",
         "gen_ai.tool.name": call.name,
-        "rigging.tool.side_effecting": bool(getattr(tools.get(call.name), "side_effecting", False)),
+        "rigging.tool.side_effecting": bool(getattr(tool, "side_effecting", False)),
         **_content(agent.spec, input_value=call.arguments),
-    })
+    }
+    if resumed:
+        attributes["rigging.resumed"] = True
+    return _span(agent, "execute_tool", attributes)
+
+
+def _prepare_call(call: ToolCall, tools: dict[str, Any], agent: Assembled, log: EventLog,
+                  run_id: str, *, start_span: bool = True) -> tuple[_CallJob, ToolResult | None]:
+    """Everything that must happen serially: event, span, guardrails, approval.
+
+    Parallel batches pass `start_span=False` and open their tool spans during
+    the serial finish phase, so sibling tool spans never overlap on the
+    exporter's nesting stack (issue #29).
+    """
+    log.append(run_id, "tool_call", call.model_dump())
     tool = tools.get(call.name)
+    tool_span = _start_tool_span(agent, call, tool) if start_span else None
     job = _CallJob(call=call, tool=tool, span=tool_span)
     if tool is None:
         return job, ToolResult.error(
-            call, f"unknown tool {call.name!r}; available: {', '.join(sorted(tools))}")
+            call, f"unknown tool {call.name!r}; available: {', '.join(sorted(tools))}"
+        )
 
     proposed = call
     verdict, notes = _apply("on_tool_call", agent.guardrails["on_tool_call"], call, tool)
@@ -878,47 +1093,63 @@ def _prepare_call(call: ToolCall, tools: dict[str, Any], agent: Assembled, log: 
         # restore a PII sentinel, and the log is the last place that value may
         # appear (ADR-0025). `tool_call` above is the model's proposal; the verdict
         # note says a rewrite happened.
-    log.append(run_id, "guardrail_verdict", {"hook": "on_tool_call", "tool": call.name,
-                                             "checks": notes})
+    log.append(
+        run_id, "guardrail_verdict", {"hook": "on_tool_call", "tool": call.name, "checks": notes}
+    )
     if isinstance(verdict, Deny):
         return job, ToolResult.error(call, f"denied by guardrail: {verdict.reason}", denied=True)
 
     if getattr(tool, "side_effecting", False):
-        log.append(run_id, "approval_requested", {"tool": proposed.name,
-                                                  "arguments": proposed.arguments})
+        log.append(
+            run_id, "approval_requested", {"tool": proposed.name, "arguments": proposed.arguments}
+        )
         try:
             approved, note = agent.approval.request(call, tool, "side-effecting tool")
         except ApprovalPending as deferred:
             # A deferred policy has no answer in this process: end the span that
             # was opened for a call that will not run, and stop the run here.
-            _end_span(agent, tool_span, {"rigging.status": "pending_approval",
-                                         "gen_ai.tool.name": call.name})
+            span = tool_span if tool_span is not None else _start_tool_span(agent, call, tool)
+            _end_span(agent, span, {"rigging.status": "pending_approval",
+                                    "gen_ai.tool.name": call.name})
             raise _suspend(log, run_id, proposed, deferred.reason) from None
-        log.append(run_id, "approval_verdict", {"tool": call.name, "approved": approved,
-                                                "note": note})
+        log.append(
+            run_id, "approval_verdict", {"tool": call.name, "approved": approved, "note": note}
+        )
         if not approved:
-            return job, ToolResult.error(
-                call, f"denied by approval policy: {note}", denied=True)
+            return job, ToolResult.error(call, f"denied by approval policy: {note}", denied=True)
     return job, None
 
 
-def _finish_call(job: _CallJob, result: ToolResult, agent: Assembled, log: EventLog,
-                 run_id: str) -> Message:
+def _finish_call(
+    job: _CallJob, result: ToolResult, agent: Assembled, log: EventLog, run_id: str
+) -> Message:
     """Everything that must stay on the main thread: spans, handoff, events, message."""
-    _end_span(agent, job.span, {"rigging.tool.denied": result.denied,
-                                "rigging.tool.is_error": result.is_error,
-                                **_content(agent.spec, output_value=result.content)})
+    span = job.span if job.span is not None else _start_tool_span(agent, job.call, job.tool)
+    _end_span(agent, span, {"rigging.tool.denied": result.denied,
+                            "rigging.tool.is_error": result.is_error,
+                            **_content(agent.spec, output_value=result.content)})
     if job.call.name == "escalate_to_human" and not result.is_error:
         _capture_handoff(agent, result.content, log, run_id)
 
-    verdict, notes = _apply("on_tool_result", agent.guardrails["on_tool_result"],
-                            job.call, result.content)
+    verdict, notes = _apply(
+        "on_tool_result", agent.guardrails["on_tool_result"], job.call, result.content
+    )
     # Hard rule 2: a guardrail that rewrites a tool result is a step a debugger
     # wants. Without this event the injection flag was invisible to the eval.
-    log.append(run_id, "guardrail_verdict", {"hook": "on_tool_result",
-                                             "tool": job.call.name, "checks": notes})
+    log.append(
+        run_id,
+        "guardrail_verdict",
+        {"hook": "on_tool_result", "tool": job.call.name, "checks": notes},
+    )
     if isinstance(verdict, Transform):
         result = result.model_copy(update={"content": verdict.value})
+    # Spans end after the guardrail with the transformed content, and pass the
+    # same stateless redaction floor as the log: pii_redaction has no
+    # on_tool_result hook, so raw tool output would otherwise reach the traces.
+    _end_span(agent, job.span, {"rigging.tool.denied": result.denied,
+                                "rigging.tool.is_error": result.is_error,
+                                **_content(agent.spec,
+                                           output_value=redact_text(result.content))})
     log.append(run_id, "tool_result", {"call_id": result.call_id, "name": result.name,
                                        "content": result.content, "is_error": result.is_error,
                                        "denied": result.denied, "duration_ms": result.duration_ms})
@@ -926,16 +1157,28 @@ def _finish_call(job: _CallJob, result: ToolResult, agent: Assembled, log: Event
                    content=result.content)
 
 
-def _execute_call(call: ToolCall, tools: dict[str, Any], agent: Assembled, log: EventLog,
-                  run_id: str, ctx: RunContext) -> Message:
+def _execute_call(
+    call: ToolCall,
+    tools: dict[str, Any],
+    agent: Assembled,
+    log: EventLog,
+    run_id: str,
+    ctx: RunContext,
+) -> Message:
     job, early = _prepare_call(call, tools, agent, log, run_id)
     result = early if early is not None else _run_tool(job.tool, job.call, ctx)
     return _finish_call(job, result, agent, log, run_id)
 
 
-def _execute_calls_parallel(calls: list[ToolCall], tools: dict[str, Any], agent: Assembled,
-                            log: EventLog, run_id: str, ctx: RunContext,
-                            max_workers: int = 8) -> list[Message]:
+def _execute_calls_parallel(
+    calls: list[ToolCall],
+    tools: dict[str, Any],
+    agent: Assembled,
+    log: EventLog,
+    run_id: str,
+    ctx: RunContext,
+    max_workers: int = 8,
+) -> list[Message]:
     """Prepare serially, run concurrently, finish serially (ADR-0022).
 
     Approvals happen before any tool starts, so a consequential call cannot race
@@ -947,22 +1190,25 @@ def _execute_calls_parallel(calls: list[ToolCall], tools: dict[str, Any], agent:
     results: list[ToolResult | None] = []
     try:
         for call in calls:
-            job, early = _prepare_call(call, tools, agent, log, run_id)
+            job, early = _prepare_call(call, tools, agent, log, run_id, start_span=False)
             jobs.append(job)
             results.append(early)
     except _Suspended:
         # Nothing ran, so every prepared span is a call that never happened:
         # end them before the run stops, or the trace claims work it did not do.
         for job in jobs:
-            _end_span(agent, job.span, {"rigging.status": "pending_approval",
-                                        "gen_ai.tool.name": job.call.name})
+            span = job.span if job.span is not None else _start_tool_span(
+                agent, job.call, job.tool)
+            _end_span(agent, span, {"rigging.status": "pending_approval",
+                                    "gen_ai.tool.name": job.call.name})
         raise
 
     runnable = [(index, job) for index, job in enumerate(jobs) if results[index] is None]
     if runnable:
         with ThreadPoolExecutor(max_workers=min(max_workers, len(runnable))) as pool:
-            futures = {pool.submit(_run_tool, job.tool, job.call, ctx): index
-                       for index, job in runnable}
+            futures = {
+                pool.submit(_run_tool, job.tool, job.call, ctx): index for index, job in runnable
+            }
             for future, index in futures.items():
                 results[index] = future.result()
 
@@ -985,47 +1231,80 @@ def _capture_handoff(agent: Assembled, content: str, log: EventLog, run_id: str)
         if not agent.handoff.transcript_run_id:
             agent.handoff = agent.handoff.model_copy(update={"transcript_run_id": run_id})
     except Exception as exc:  # a malformed handoff must not crash the run
-        log.append(run_id, "error", {"stage": "escalation", "error": str(exc), "raw": content[:200]})
+        log.append(
+            run_id, "error", {"stage": "escalation", "error": str(exc), "raw": content[:200]}
+        )
         return
-    log.append(run_id, "escalation", {"reason": agent.handoff.reason,
-                                      "summary": agent.handoff.summary,
-                                      "facts": agent.handoff.facts,
-                                      "transcript_run_id": agent.handoff.transcript_run_id})
+    log.append(
+        run_id,
+        "escalation",
+        {
+            "reason": agent.handoff.reason,
+            "summary": agent.handoff.summary,
+            "facts": agent.handoff.facts,
+            "transcript_run_id": agent.handoff.transcript_run_id,
+        },
+    )
 
 
 _EXHAUSTED_NUDGE = (
     "You have reached this run's limit. Answer now with what you have, or say plainly "
-    "what is missing and that a human will follow up. Do not call tools.")
+    "what is missing and that a human will follow up. Do not call tools."
+)
 _EMPTY_NUDGE = (
     "Your last reply was empty. Answer the user now with what you have, or say plainly "
-    "what is missing. Do not call tools.")
+    "what is missing. Do not call tools."
+)
 
 
-def _final_answer(agent: Assembled, spec: AgentSpec, messages: list[Message], log: EventLog,
-                  run_id: str, *, nudge: str = _EXHAUSTED_NUDGE) -> ModelResponse | None:
+def _final_answer(
+    agent: Assembled,
+    spec: AgentSpec,
+    messages: list[Message],
+    log: EventLog,
+    run_id: str,
+    *,
+    nudge: str = _EXHAUSTED_NUDGE,
+) -> ModelResponse | None:
     """One last call with tools disabled: budget exhaustion or an empty answer."""
-    request = ModelRequest(model=spec.model,
-                           messages=[*messages, Message(role="user", content=nudge)],
-                           tools=[])
+    request = ModelRequest(
+        model=spec.model, messages=[*messages, Message(role="user", content=nudge)], tools=[]
+    )
     log.append(run_id, "model_request", {"model": spec.model, "final_answer": True})
     try:
         response: ModelResponse = agent.client.complete(request)
     except Exception as exc:
         log.append(run_id, "error", {"stage": "final_answer", "error": str(exc)})
         return None
-    log.append(run_id, "model_response", {"content": response.message.content,
-                                          "usage": response.usage.model_dump(), "final_answer": True})
+    log.append(
+        run_id,
+        "model_response",
+        {
+            "content": response.message.content,
+            "usage": response.usage.model_dump(),
+            "final_answer": True,
+        },
+    )
     return response
 
 
 # ------------------------------------------------------------------ approve & resume
 
-def resume_run(spec: AgentSpec, run_id: str, *, approved: bool, approver: str,
-               note: str = "", registry: Registry | None = None, client: Any = None,
-               log: EventLog | None = None,
-               stream: Callable[[ModelDelta], None] | None = None,
-               prices: PriceTable | None = None,
-               cancel: Any = None) -> RunResult:
+
+def resume_run(
+    spec: AgentSpec,
+    run_id: str,
+    *,
+    approved: bool,
+    approver: str,
+    note: str = "",
+    registry: Registry | None = None,
+    client: Any = None,
+    log: EventLog | None = None,
+    stream: Callable[[ModelDelta], None] | None = None,
+    prices: PriceTable | None = None,
+    cancel: Any = None,
+) -> RunResult:
     """Answer a pending approval and continue the run from the log (ADR-0029).
 
     The decision is recorded once (`EventLog.decide_approval`), then the loop is
@@ -1042,10 +1321,10 @@ def resume_run(spec: AgentSpec, run_id: str, *, approved: bool, approver: str,
             raise RiggingError(f"unknown run {run_id!r}")
         if row["parent_run_id"]:
             raise RiggingError(
-                f"run {run_id!r} is a subagent run; only root runs resume (ADR-0029)")
+                f"run {run_id!r} is a subagent run; only root runs resume (ADR-0029)"
+            )
         if row["status"] != "pending_approval":
-            raise RiggingError(
-                f"run {run_id!r} is {row['status']!r}, not 'pending_approval'")
+            raise RiggingError(f"run {run_id!r} is {row['status']!r}, not 'pending_approval'")
         pending = log.pending_approval(run_id)
         if pending is None:
             raise RiggingError(f"run {run_id!r} has no unanswered approval")
@@ -1054,104 +1333,178 @@ def resume_run(spec: AgentSpec, run_id: str, *, approved: bool, approver: str,
             # The stop was recorded while the run was parked. Answering the
             # approval now would execute a side effect the caller already
             # withdrew, so the run ends here and the tool never runs (ADR-0030).
-            log.append(run_id, "run_finished",
-                       {"status": "cancelled",
-                        "reason": "stop requested before the approval was answered"})
+            log.append(
+                run_id,
+                "run_finished",
+                {
+                    "status": "cancelled",
+                    "reason": "stop requested before the approval was answered",
+                },
+            )
             log.finish_run(run_id, "cancelled")
-            return RunResult(run_id=run_id, status="cancelled",
-                             usage=log.usage(run_id), steps=_model_steps(log, run_id))
+            return RunResult(
+                run_id=run_id,
+                status="cancelled",
+                usage=log.usage(run_id),
+                steps=_model_steps(log, run_id),
+            )
+
+        if row["spec_hash"] != spec.spec_hash:
+            raise RiggingError(
+                f"run {run_id!r} was started under spec_hash {row['spec_hash']!r} but "
+                f"the loaded manifest hashes to {spec.spec_hash!r}; refusing to resume "
+                "under a different manifest")
 
         arguments = pending.get("arguments") or {}
         digest = pending.get("arguments_sha256")
         if digest and digest != _arguments_digest(arguments):
             raise RiggingError(
                 f"approval {pending.get('approval_id')} no longer matches the arguments "
-                "it was bound to; refusing to resume")
+                "it was bound to; refusing to resume"
+            )
 
         expires_at = pending.get("expires_at")
         if expires_at is not None and time.time() >= float(expires_at) and approved:
             # Silence is a denial, never an authorisation (ADR-0023, ADR-0029).
             approved, note = False, note or "expired: no answer before the TTL"
 
-        if log.decide_approval(run_id, str(pending["approval_id"]), approved=approved,
-                               approver=approver, note=note,
-                               tool=str(pending.get("tool") or "")) is None:
-            raise RiggingError(
-                f"approval {pending.get('approval_id')} was already answered")
+        if (
+            log.decide_approval(
+                run_id,
+                str(pending["approval_id"]),
+                approved=approved,
+                approver=approver,
+                note=note,
+                tool=str(pending.get("tool") or ""),
+            )
+            is None
+        ):
+            raise RiggingError(f"approval {pending.get('approval_id')} was already answered")
     except Exception:
         if created_log:
             log.close()
         raise
 
     session_id = str(row["session_id"] or "")
-    log.append(run_id, "run_resumed", {
-        "approval_id": pending.get("approval_id"),
-        "approved": approved,
-        "approver": approver,
-    })
-    return _continue_run(spec, run_id, session_id, pending, approved=approved,
-                         approver=approver, note=note, registry=registry, client=client,
-                         log=log, owns_log=created_log, stream=stream, prices=prices,
-                         cancel=cancel)
+    log.append(
+        run_id,
+        "run_resumed",
+        {
+            "approval_id": pending.get("approval_id"),
+            "approved": approved,
+            "approver": approver,
+        },
+    )
+    return _continue_run(
+        spec,
+        run_id,
+        session_id,
+        pending,
+        approved=approved,
+        approver=approver,
+        note=note,
+        registry=registry,
+        client=client,
+        log=log,
+        owns_log=created_log,
+        stream=stream,
+        prices=prices,
+        cancel=cancel,
+    )
 
 
-def _continue_run(spec: AgentSpec, run_id: str, session_id: str, pending: dict[str, Any], *,
-                  approved: bool, approver: str, note: str, registry: Registry | None,
-                  client: Any, log: EventLog, owns_log: bool,
-                  stream: Callable[[ModelDelta], None] | None,
-                  prices: PriceTable | None, cancel: Any = None) -> RunResult:
-    agent = assemble(spec, registry=registry, client=client, prices=prices,
-                     session_id=session_id)
+def _continue_run(
+    spec: AgentSpec,
+    run_id: str,
+    session_id: str,
+    pending: dict[str, Any],
+    *,
+    approved: bool,
+    approver: str,
+    note: str,
+    registry: Registry | None,
+    client: Any,
+    log: EventLog,
+    owns_log: bool,
+    stream: Callable[[ModelDelta], None] | None,
+    prices: PriceTable | None,
+    cancel: Any = None,
+) -> RunResult:
+    agent = assemble(spec, registry=registry, client=client, prices=prices, session_id=session_id)
     ctx = RunContext(session_id=session_id, run_id=run_id)
-    used_tools = {str(ev["payload"].get("name"))
-                  for ev in log.events(run_id, type_="tool_call")}
+    used_tools = {str(ev["payload"].get("name")) for ev in log.events(run_id, type_="tool_call")}
     root: dict[str, Any] = {"span": None, "ended": False, "finished": False}
     finish, close_and = _run_hooks(agent, log, run_id, root, used_tools, owns_log)
 
-    _attach_subagents(agent, spec, log, session_id, run_id,
-                      registry=registry, client=client, depth=0)
+    _attach_subagents(
+        agent, spec, log, session_id, run_id, registry=registry, client=client, depth=0
+    )
 
     system = spec.prompt().strip()
     if agent.skills is not None:
         system = f"{system}\n\n{agent.skills.index_block(spec.skills)}".strip()
-    messages = log.messages(run_id)
+    messages = log.session_messages(session_id)
     if system and not any(m.role == "system" for m in messages):
         messages.insert(0, Message(role="system", content=system))
 
-    root["span"] = _span(agent, "invoke_agent", {
-        "langfuse.observation.type": "agent",
-        "gen_ai.operation.name": "invoke_agent",
-        "gen_ai.system": agent.client.name if hasattr(agent.client, "name") else "openai",
-        "gen_ai.request.model": spec.model,
-        "gen_ai.agent.name": spec.name,
-        "session.id": session_id,
-        "rigging.run_id": run_id,
-        "rigging.resumed": True,
-        "rigging.approval_id": pending.get("approval_id"),
-        "rigging.approver": approver,
-        **_trace_tags(),
-        **_trace_name(),
-    })
+    root["span"] = _span(
+        agent,
+        "invoke_agent",
+        {
+            "langfuse.observation.type": "agent",
+            "gen_ai.operation.name": "invoke_agent",
+            "gen_ai.system": agent.client.name if hasattr(agent.client, "name") else "openai",
+            "gen_ai.request.model": spec.model,
+            "gen_ai.agent.name": spec.name,
+            "session.id": session_id,
+            "rigging.run_id": run_id,
+            "rigging.resumed": True,
+            "rigging.approval_id": pending.get("approval_id"),
+            "rigging.approver": approver,
+            **_trace_tags(),
+            **_trace_name(),
+        },
+    )
 
     if _stop_requested(cancel):
         # The approval was answered, but a stop arrived while the run was parked:
         # the approved side effect must not run now (ADR-0030).
-        return _finish_cancelled(agent, log, run_id, finish, close_and,
-                                 step=_model_steps(log, run_id), output="",
-                                 usage=log.usage(run_id))
+        return _finish_cancelled(
+            agent,
+            log,
+            run_id,
+            finish,
+            close_and,
+            step=_model_steps(log, run_id),
+            output="",
+            usage=log.usage(run_id),
+        )
 
     try:
-        messages.extend(_resume_calls(pending, agent, log, run_id, ctx,
-                                      approved=approved, note=note))
+        messages.extend(
+            _resume_calls(pending, agent, log, run_id, ctx, approved=approved, note=note)
+        )
     except _Suspended as suspended:
         return close_and(_pending_result(log, run_id, suspended.pending))
 
     try:
-        return _drive(agent=agent, spec=spec, log=log, run_id=run_id, ctx=ctx,
-                      messages=messages, usage=log.usage(run_id),
-                      started=time.perf_counter(), first_step=_model_steps(log, run_id) + 1,
-                      stream=stream, root=root, used_tools=used_tools,
-                      finish=finish, close_and=close_and, cancel=cancel)
+        return _drive(
+            agent=agent,
+            spec=spec,
+            log=log,
+            run_id=run_id,
+            ctx=ctx,
+            messages=messages,
+            usage=log.usage(run_id),
+            started=time.perf_counter(),
+            first_step=_model_steps(log, run_id) + 1,
+            stream=stream,
+            root=root,
+            used_tools=used_tools,
+            finish=finish,
+            close_and=close_and,
+            cancel=cancel,
+        )
     except _Suspended as suspended:
         return close_and(_pending_result(log, run_id, suspended.pending))
 
@@ -1166,8 +1519,16 @@ def _last_model_calls(log: EventLog, run_id: str) -> list[ToolCall]:
     return calls
 
 
-def _resume_calls(pending: dict[str, Any], agent: Assembled, log: EventLog, run_id: str,
-                  ctx: RunContext, *, approved: bool, note: str) -> list[Message]:
+def _resume_calls(
+    pending: dict[str, Any],
+    agent: Assembled,
+    log: EventLog,
+    run_id: str,
+    ctx: RunContext,
+    *,
+    approved: bool,
+    note: str,
+) -> list[Message]:
     """Finish the interrupted batch: the approved call, then any sibling call.
 
     Calls that already produced a `tool_result` are skipped, which is the whole
@@ -1180,16 +1541,27 @@ def _resume_calls(pending: dict[str, Any], agent: Assembled, log: EventLog, run_
         if call.id in answered:
             continue
         if call.id == pending.get("call_id"):
-            out.append(_execute_resumed_call(call, tools, agent, log, run_id, ctx,
-                                             approved=approved, note=note))
+            out.append(
+                _execute_resumed_call(
+                    call, tools, agent, log, run_id, ctx, approved=approved, note=note
+                )
+            )
         else:
             out.append(_execute_call(call, tools, agent, log, run_id, ctx))
     return out
 
 
-def _execute_resumed_call(call: ToolCall, tools: dict[str, Any], agent: Assembled,
-                          log: EventLog, run_id: str, ctx: RunContext, *,
-                          approved: bool, note: str) -> Message:
+def _execute_resumed_call(
+    call: ToolCall,
+    tools: dict[str, Any],
+    agent: Assembled,
+    log: EventLog,
+    run_id: str,
+    ctx: RunContext,
+    *,
+    approved: bool,
+    note: str,
+) -> Message:
     """Run the call the approval was for, without preparing it a second time.
 
     `on_tool_call` runs again on purpose: the post-transform arguments are not in
@@ -1198,32 +1570,45 @@ def _execute_resumed_call(call: ToolCall, tools: dict[str, Any], agent: Assemble
     log reads as one decision made twice by the same chain.
     """
     tool = tools.get(call.name)
-    span = _span(agent, "execute_tool", {
-        "langfuse.observation.type": "tool",
-        "gen_ai.operation.name": "execute_tool",
-        "gen_ai.tool.name": call.name,
-        "rigging.tool.side_effecting": bool(getattr(tool, "side_effecting", False)),
-        "rigging.resumed": True,
-        **_content(agent.spec, input_value=call.arguments),
-    })
+    span = _span(
+        agent,
+        "execute_tool",
+        {
+            "langfuse.observation.type": "tool",
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": call.name,
+            "rigging.tool.side_effecting": bool(getattr(tool, "side_effecting", False)),
+            "rigging.resumed": True,
+            **_content(agent.spec, input_value=call.arguments),
+        },
+    )
     job = _CallJob(call=call, tool=tool, span=span)
     if tool is None:
-        return _finish_call(job, ToolResult.error(
-            call, f"unknown tool {call.name!r}; available: {', '.join(sorted(tools))}"),
-            agent, log, run_id)
+        return _finish_call(
+            job,
+            ToolResult.error(
+                call, f"unknown tool {call.name!r}; available: {', '.join(sorted(tools))}"
+            ),
+            agent,
+            log,
+            run_id,
+        )
 
     verdict, notes = _apply("on_tool_call", agent.guardrails["on_tool_call"], call, tool)
     if isinstance(verdict, Transform):
         job.call = call = verdict.value
-    log.append(run_id, "guardrail_verdict", {"hook": "on_tool_call", "tool": call.name,
-                                             "checks": notes, "resumed": True})
+    log.append(
+        run_id,
+        "guardrail_verdict",
+        {"hook": "on_tool_call", "tool": call.name, "checks": notes, "resumed": True},
+    )
 
     if isinstance(verdict, Deny):
-        result = ToolResult.error(call, f"denied by guardrail: {verdict.reason}",
-                                  denied=True)
+        result = ToolResult.error(call, f"denied by guardrail: {verdict.reason}", denied=True)
     elif not approved:
         result = ToolResult.error(
-            call, f"denied by approval policy: {note or 'denied'}", denied=True)
+            call, f"denied by approval policy: {note or 'denied'}", denied=True
+        )
     else:
         result = _run_tool(tool, call, ctx)
     return _finish_call(job, result, agent, log, run_id)

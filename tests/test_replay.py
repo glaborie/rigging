@@ -48,6 +48,62 @@ def test_replay_is_network_free_and_faithful(two_tools_manifest, tmp_path):
     assert replayed.output == live.output
 
 
+def test_cli_replay_does_not_auto_approve_side_effecting_tools(tmp_path, monkeypatch):
+    """--replay must not silently approve a side-effecting tool; --yes still does."""
+    import json
+    import sqlite3
+    import sys
+    from pathlib import Path
+
+    import yaml
+
+    from rigging import cli
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples/b2b-support"))
+    import seed
+
+    demo = tmp_path / "demo.db"
+    seed.build_db(demo, seed=7)
+    monkeypatch.setenv("RIGGING_DEMO_DB", str(demo))
+
+    manifest = tmp_path / "agent.yaml"
+    manifest.write_text(yaml.safe_dump({
+        "name": "replay-approval", "model": "fake", "system_prompt": "be terse",
+        "tools": ["refund_order"],
+        "approval": {"policy": "auto_deny", "side_effecting_tools": ["refund_order"]},
+        "limits": {"max_steps": 3, "max_tokens": 2000},
+    }))
+
+    turns = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "1", "name": "refund_order",
+             "arguments": {"order_id": "ORD-1002", "amount": 10.0, "reason": "test"}}]},
+        {"role": "assistant", "content": "refund denied"},
+    ]
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("\n".join(
+        json.dumps({"type": "model_response", "payload": {
+            **turn, "usage": {"input_tokens": 1, "output_tokens": 1},
+            "finish_reason": "stop"}})
+        for turn in turns
+    ) + "\n")
+
+    def note():
+        with sqlite3.connect(demo) as db:
+            return db.execute(
+                "SELECT note FROM orders WHERE order_id = 'ORD-1002'").fetchone()[0]
+
+    original = note()
+    args = ["run", str(manifest), "refund ORD-1002", "--replay", str(transcript),
+            "--db", str(tmp_path / "events.db")]
+
+    assert cli.main(args) == 0
+    assert note() == original, "replay without --yes must not run a side-effecting tool"
+
+    assert cli.main([*args, "--yes"]) == 0
+    assert "refund 10.0 USD" in note()
+
+
 def test_replay_exhaustion_is_loud(two_tools_manifest, tmp_path):
     from rigging.events import EventLog
 

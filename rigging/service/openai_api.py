@@ -9,10 +9,11 @@ Three consequences follow from the client having no approval channel, and each i
 enforced rather than described:
 
 * The manifest's `cli` policy is replaced with `AutoDenyApproval`: its prompt
-  would block a request thread on a terminal nobody can see. `auto_deny` and
-  `scripted` are deliberate unattended choices and are left alone (the same rule
-  as the page, ADR-0023). Either way, a side-effecting tool cannot run unapproved
-  (hard rule 4).
+  would block a request thread on a terminal nobody can see. `deferred` is
+  replaced too: this surface has no approval channel to resume a parked run, so
+  it would return an empty answer. `auto_deny` and `scripted` are deliberate
+  unattended choices and are left alone (the same rule as the page, ADR-0023).
+  Either way, a side-effecting tool cannot run unapproved (hard rule 4).
 * The session is keyed by the client's `X-Conversation-Id` header. Without it the
   request is refused: a fresh session per request would quietly lose the sentinel
   map, and a shared one would resolve `[EMAIL_1]` across two conversations
@@ -30,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import queue
 import threading
 import time
@@ -41,6 +43,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from rigging.approvals import AutoDenyApproval
+from rigging.cancel import EventCancellation
 from rigging.errors import RiggingError
 from rigging.events import EventLog
 from rigging.loop import run_agent
@@ -56,6 +59,8 @@ MAX_MESSAGE_CHARS = 32_000
 #: large model call that the manifest's token budget only sees after the fact.
 MAX_MESSAGES = 200
 MAX_CONVERSATION_CHARS = 200_000
+
+logger = logging.getLogger(__name__)
 
 #: A LibreChat conversation id is the client's key, not ours: hash it so a header
 #: can never collide with a harness session id or travel into the log verbatim.
@@ -220,9 +225,27 @@ class OpenAIBridge:
 
     # ------------------------------------------------------------------- answer
 
-    def complete(self, turn: PreparedTurn, body: ChatCompletionRequest) -> dict[str, Any]:
+    def claim(self, turn: PreparedTurn) -> str | None:
+        """Open the session and its run before a response starts.
+
+        Returns `None` when a turn is already running for this conversation: the
+        claim is one atomic check-and-insert (issue #30), so two concurrent
+        requests cannot both start a turn. Streaming must claim here because a
+        generator does not run until the response is iterated.
+        """
+        log = EventLog(self.db)
+        try:
+            sid = log.start_session(turn.session_id, title=self.spec.name,
+                                    spec_hash=self.spec.spec_hash)
+            return log.claim_run(session_id=sid, spec_hash=self.spec.spec_hash,
+                                 model=self.spec.model)
+        finally:
+            log.close()
+
+    def complete(self, turn: PreparedTurn, body: ChatCompletionRequest, *,
+                 run_id: str | None = None) -> dict[str, Any]:
         """One turn, as a `chat.completion` object."""
-        result = self._turn(turn.prompt, turn.history, turn.session_id)
+        result = self._turn(turn.prompt, turn.history, turn.session_id, run_id=run_id)
         content = _content(result)
         return {
             "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
@@ -240,8 +263,8 @@ class OpenAIBridge:
                         "status": result.status},
         }
 
-    def stream(self, turn: PreparedTurn,
-               body: ChatCompletionRequest) -> Iterator[str]:
+    def stream(self, turn: PreparedTurn, body: ChatCompletionRequest, *,
+               run_id: str | None = None) -> Iterator[str]:
         """One turn, as `chat.completion.chunk` SSE frames.
 
         With no `on_output` guardrail the model's deltas are forwarded as they
@@ -255,20 +278,26 @@ class OpenAIBridge:
         include_usage = bool(body.stream_options
                              and body.stream_options.get("include_usage"))
         if self.spec.guardrails.on_output:
-            yield from self._buffered_stream(turn, include_usage)
+            yield from self._buffered_stream(turn, include_usage, run_id)
             return
 
         events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        cancel = EventCancellation()
+        run: dict[str, str] = {}
 
         def emit(delta: ModelDelta) -> None:
-            if delta.text:
+            if delta.text and not cancel.is_set():
                 events.put(("text", delta.text))
+
+        def on_run(rid: str) -> None:
+            run.setdefault("run_id", rid)
 
         def work() -> None:
             try:
                 events.put(("done", self._turn(turn.prompt, turn.history,
-                                               turn.session_id, emit)))
+                                               turn.session_id, emit, run_id=run_id)))
             except Exception as exc:  # handed to the stream, not raised here
+                logger.exception("openai stream turn failed")
                 events.put(("error", exc))
 
         threading.Thread(target=work, name="rigging-openai-stream", daemon=True).start()
@@ -288,31 +317,25 @@ class OpenAIBridge:
             if kind == "error":
                 # A frame, not a broken connection: the UI shows the reason and
                 # the client is not left waiting for a `[DONE]` that never comes.
-                yield _error_frame(value)
+                yield _error_frame()
                 yield "data: [DONE]\n\n"
                 return
-            result: RunResult = value
-            seen = "".join(streamed)
-            if not seen:
-                # A denial, or a budget-exhausted run whose final answer was a
-                # non-streamed call: there are no deltas, but there is a reason.
-                for piece in _pieces(_content(result)):
-                    yield _chunk(completion_id, created, self.model_id,
-                                 {"content": piece}, None)
-            elif result.output and result.output != seen:
-                # The budget-exhausted final answer is a second, non-streamed model
-                # call. It is the authoritative output, so deliver it even though
-                # the narration before it already went out.
-                for piece in _pieces(result.output):
-                    yield _chunk(completion_id, created, self.model_id,
-                                 {"content": piece}, None)
-            yield _final_chunk(completion_id, created, self.model_id, result)
-            if include_usage:
-                yield _usage_chunk(completion_id, created, self.model_id, result)
-            yield "data: [DONE]\n\n"
-            return
+        finally:
+            if not finished:
+                # The client went away: stop at the next step boundary and record
+                # why in the log (ADR-0030).
+                cancel.set()
+                rid = run.get("run_id")
+                if rid is not None:
+                    log = EventLog(self.db)
+                    try:
+                        log.request_cancel(rid, reason="client disconnected",
+                                           by="openai_api")
+                    finally:
+                        log.close()
 
-    def _buffered_stream(self, turn: PreparedTurn, include_usage: bool) -> Iterator[str]:
+    def _buffered_stream(self, turn: PreparedTurn, include_usage: bool,
+                         run_id: str | None = None) -> Iterator[str]:
         """Run first, then stream the answer the guardrails approved."""
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -320,8 +343,9 @@ class OpenAIBridge:
                      {"role": "assistant", "content": ""}, None)
         try:
             result = self._turn(turn.prompt, turn.history, turn.session_id)
-        except Exception as exc:  # a frame, not a broken connection
-            yield _error_frame(exc)
+        except Exception:  # a frame, not a broken connection
+            logger.exception("openai buffered stream turn failed")
+            yield _error_frame()
             yield "data: [DONE]\n\n"
             return
         for piece in _pieces(_content(result)):
@@ -335,7 +359,8 @@ class OpenAIBridge:
     # --------------------------------------------------------------------- turn
 
     def _turn(self, prompt: str, history: list[Message], session_id: str,
-              stream: Callable[[ModelDelta], None] | None = None) -> RunResult:
+              stream: Callable[[ModelDelta], None] | None = None,
+              run_id: str | None = None) -> RunResult:
         log = EventLog(self.db)
         try:
             sid = log.start_session(session_id, title=self.spec.name,
@@ -345,18 +370,20 @@ class OpenAIBridge:
             # guardrail cannot leave a row saying "running" forever. The insert is
             # idempotent: `run_agent` confirms this id rather than opening another.
             run_id = log.start_run(session_id=sid, spec_hash=self.spec.spec_hash,
-                                   model=self.spec.model)
+                                   model=self.spec.model, run_id=run_id)
             try:
                 result = run_agent(
                     self.spec, prompt, log=log, session_id=sid, history=history,
-                    # The manifest's `cli` policy would block this request thread on
-                    # a terminal prompt nobody can see. `auto_deny` and `scripted`
-                    # are deliberate unattended choices, so they are left alone
-                    # (the same rule as the page, ADR-0023).
+                    # `cli` would block this request thread on a terminal prompt
+                    # nobody can see; `deferred` would park a run this surface
+                    # has no approval channel to resume. `auto_deny` and
+                    # `scripted` are deliberate unattended choices, so they are
+                    # left alone (the same rule as the page, ADR-0023).
                     approval=(AutoDenyApproval()
-                              if self.spec.approval.policy == "cli" else None),
+                              if self.spec.approval.policy in ("cli", "deferred")
+                              else None),
                     client=self._client_factory(), registry=self._registry,
-                    stream=stream, run_id=run_id,
+                    stream=stream, run_id=run_id, cancel=cancel,
                 )
             except Exception as exc:
                 log.append(run_id, "error", {"error": f"{type(exc).__name__}: {exc}"})
@@ -516,6 +543,7 @@ def _usage_chunk(completion_id: str, created: int, model: str,
     return f"data: {json.dumps(body)}\n\n"
 
 
-def _error_frame(exc: Exception) -> str:
-    body = {"error": {"message": str(exc), "type": type(exc).__name__, "code": 500}}
+def _error_frame() -> str:
+    body = {"error": {"message": PUBLIC_MESSAGES["run_failed"],
+                      "type": "run_failed", "code": 500}}
     return f"data: {json.dumps(body)}\n\n"
