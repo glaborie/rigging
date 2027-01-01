@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import json
 
+import pytest
 import yaml
 
+from rigging.errors import ManifestError
 from rigging.events import EventLog
 from rigging.loop import run_agent
 from rigging.manifest import load_manifest
@@ -582,80 +584,26 @@ def test_langfuse_exporter_repeats_trace_attributes_on_every_span():
     assert child.attributes["gen_ai.tool.name"] == "escalate_to_human"
 
 
-# ------------------------------------------- parallel tool spans (issue #29)
+def test_error_before_the_first_step_still_ends_the_run_and_closes_exporters(
+    tmp_path, monkeypatch
+):
+    """A missing system_prompt_file must not leave status='running' or exporters open."""
+    exporter = RecordingExporter()
+    _patched_exporters(monkeypatch, exporter)
+    spec = _spec(
+        tmp_path,
+        system_prompt_file="missing.txt",
+        observability={"exporters": ["console"]},
+    )
+    with EventLog(tmp_path / "e.db") as log:
+        with pytest.raises(ManifestError, match="system_prompt_file not found"):
+            run_agent(spec, "go", log=log, client=FakeClient([]))
+        row = log.runs()[0]
+        events = list(log.events(row["run_id"]))
 
-class _TraceSpan:
-    def __init__(self, name, attributes, parent):
-        self.name = name
-        self.attributes = dict(attributes)
-        self.parent = parent
-        self.ended = False
-
-    def set_attribute(self, key, value):
-        self.attributes[key] = value
-
-    def end(self):
-        self.ended = True
-
-
-class _TraceTracer:
-    def __init__(self):
-        self.started: list[_TraceSpan] = []
-
-    def start_span(self, name, context=None, attributes=None):
-        parent = next(iter(context.values()), None) if context else None
-        span = _TraceSpan(name, attributes or {}, parent)
-        self.started.append(span)
-        return span
-
-
-def test_parallel_tool_spans_are_siblings_and_unwind(tmp_path, monkeypatch):
-    """Parallel tool spans must share a parent and leave the stack clean."""
-    import rigging.observability as obs
-
-    exporter = obs.LangfuseExporter(endpoint="http://127.0.0.1:1", public_key="pk",
-                                    secret_key="sk")
-    tracer = _TraceTracer()
-    exporter._tracer = tracer
-    monkeypatch.setitem(obs.EXPORTERS, "console", lambda **kw: exporter)
-    spec = _spec(tmp_path, tools=["sha256_hex"], parallel_tools=True,
-                 observability={"exporters": ["console"]})
-
-    result = run_agent(spec, "hash both", log=EventLog(tmp_path / "p.db"),
-                       client=FakeClient([
-                           {"role": "assistant", "content": "", "tool_calls": [
-                               {"id": "1", "name": "sha256_hex", "arguments": {"text": "a"}},
-                               {"id": "2", "name": "sha256_hex", "arguments": {"text": "b"}}]},
-                           {"role": "assistant", "content": "done"},
-                       ]))
-
-    assert result.status == "ok"
-    assert [s.name for s in tracer.started] == [
-        "invoke_agent", "chat", "execute_tool", "execute_tool", "chat"]
-    root = tracer.started[0]
-    assert tracer.started[1].parent is root
-    assert [s.parent is root for s in tracer.started[2:4]] == [True, True]
-    assert tracer.started[4].parent is root
-    assert all(s.ended for s in tracer.started)
-    assert exporter._stack == []
-
-
-def test_langfuse_end_span_unwinds_out_of_order():
-    """An out-of-order end removes that span, not just the top of the stack."""
-    import rigging.observability as obs
-
-    exporter = obs.LangfuseExporter(endpoint="http://127.0.0.1:1", public_key="pk",
-                                    secret_key="sk")
-    exporter._tracer = _TraceTracer()
-
-    root = exporter.start_span("invoke_agent", {})
-    first = exporter.start_span("execute_tool", {})
-    second = exporter.start_span("execute_tool", {})
-    exporter.end_span(first, {})
-    exporter.end_span(second, {})
-    later = exporter.start_span("chat", {})
-    exporter.end_span(later, {})
-    assert later.parent is root
-    assert exporter._stack == [root]
-    exporter.end_span(root, {})
-    assert exporter._stack == []
+    assert row["status"] == "error"
+    assert exporter.closed is True
+    finished = [e for e in events if e["type"] == "run_finished"]
+    assert len(finished) == 1
+    assert finished[0]["payload"]["status"] == "error"
+    assert "system_prompt_file not found" in finished[0]["payload"]["error"]

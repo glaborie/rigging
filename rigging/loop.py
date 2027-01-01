@@ -584,35 +584,30 @@ def run_agent(
     ctx = RunContext(session_id=session_id, run_id=run_id)
     _finish, _close_and = _run_hooks(agent, log, run_id, root, used_tools, owns_log)
 
-    system = spec.prompt().strip()
-    if agent.skills is not None:
-        index = agent.skills.index_block(spec.skills)
-        system = f"{system}\n\n{index}".strip()
+    try:
+        system = spec.prompt().strip()
+        if agent.skills is not None:
+            index = agent.skills.index_block(spec.skills)
+            system = f"{system}\n\n{index}".strip()
 
-    messages: list[Message] = list(history or [])
-    if not any(m.role == "system" for m in messages) and system:
-        messages.insert(0, Message(role="system", content=system))
+        messages: list[Message] = list(history or [])
+        if not any(m.role == "system" for m in messages) and system:
+            messages.insert(0, Message(role="system", content=system))
 
-    verdict, notes = _apply(
-        "on_input", agent.guardrails["on_input"], [Message(role="user", content=prompt)]
-    )
-    log.append(run_id, "guardrail_verdict", {"hook": "on_input", "checks": notes})
-    if isinstance(verdict, Deny):
-        return _close_and(RunResult(run_id=run_id, status="denied", error=verdict.reason))
-    user_content = verdict.value if isinstance(verdict, Transform) else prompt
-    messages.append(Message(role="user", content=user_content))
-    log.append(run_id, "input_received", {"content": user_content})
+        verdict, notes = _apply("on_input", agent.guardrails["on_input"], [Message(role="user", content=prompt)])
+        log.append(run_id, "guardrail_verdict", {"hook": "on_input", "checks": notes})
+        if isinstance(verdict, Deny):
+            return _close_and(RunResult(run_id=run_id, status="denied", error=verdict.reason))
+        user_content = verdict.value if isinstance(verdict, Transform) else prompt
+        messages.append(Message(role="user", content=user_content))
+        log.append(run_id, "input_received", {"content": user_content})
 
-    _attach_subagents(
-        agent, spec, log, session_id, run_id, registry=registry, client=client, depth=depth
-    )
+        _attach_subagents(agent, spec, log, session_id, run_id,
+                          registry=registry, client=client, depth=depth)
 
-    usage = Usage()
-    started = time.perf_counter()
-    root["span"] = _span(
-        agent,
-        "invoke_agent",
-        {
+        usage = Usage()
+        started = time.perf_counter()
+        root["span"] = _span(agent, "invoke_agent", {
             "langfuse.observation.type": "agent",
             "gen_ai.operation.name": "invoke_agent",
             "gen_ai.system": agent.client.name if hasattr(agent.client, "name") else "openai",
@@ -625,28 +620,17 @@ def run_agent(
             **_trace_tags(),
             **_trace_name(),
             **_content(spec, input_value=user_content),
-        },
-    )
-    try:
-        return _drive(
-            agent=agent,
-            spec=spec,
-            log=log,
-            run_id=run_id,
-            ctx=ctx,
-            messages=messages,
-            usage=usage,
-            started=started,
-            first_step=1,
-            stream=stream,
-            root=root,
-            used_tools=used_tools,
-            finish=_finish,
-            close_and=_close_and,
-            cancel=cancel,
-        )
+        })
+        return _drive(agent=agent, spec=spec, log=log, run_id=run_id, ctx=ctx,
+                      messages=messages, usage=usage, started=started, first_step=1,
+                      stream=stream, root=root, used_tools=used_tools,
+                      finish=_finish, close_and=_close_and, cancel=cancel)
     except _Suspended as suspended:
         return _close_and(_pending_result(log, run_id, suspended.pending))
+    except Exception as exc:
+        _close_and(RunResult(run_id=run_id, status="error",
+                             error=f"{type(exc).__name__}: {exc}"))
+        raise
 
 
 def _drive(
