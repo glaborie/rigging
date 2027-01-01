@@ -9,10 +9,11 @@ Three consequences follow from the client having no approval channel, and each i
 enforced rather than described:
 
 * The manifest's `cli` policy is replaced with `AutoDenyApproval`: its prompt
-  would block a request thread on a terminal nobody can see. `auto_deny` and
-  `scripted` are deliberate unattended choices and are left alone (the same rule
-  as the page, ADR-0023). Either way, a side-effecting tool cannot run unapproved
-  (hard rule 4).
+  would block a request thread on a terminal nobody can see. `deferred` is
+  replaced too: this surface has no approval channel to resume a parked run, so
+  it would return an empty answer. `auto_deny` and `scripted` are deliberate
+  unattended choices and are left alone (the same rule as the page, ADR-0023).
+  Either way, a side-effecting tool cannot run unapproved (hard rule 4).
 * The session is keyed by the client's `X-Conversation-Id` header. Without it the
   request is refused: a fresh session per request would quietly lose the sentinel
   map, and a shared one would resolve `[EMAIL_1]` across two conversations
@@ -349,12 +350,14 @@ class OpenAIBridge:
             try:
                 result = run_agent(
                     self.spec, prompt, log=log, session_id=sid, history=history,
-                    # The manifest's `cli` policy would block this request thread on
-                    # a terminal prompt nobody can see. `auto_deny` and `scripted`
-                    # are deliberate unattended choices, so they are left alone
-                    # (the same rule as the page, ADR-0023).
+                    # `cli` would block this request thread on a terminal prompt
+                    # nobody can see; `deferred` would park a run this surface
+                    # has no approval channel to resume. `auto_deny` and
+                    # `scripted` are deliberate unattended choices, so they are
+                    # left alone (the same rule as the page, ADR-0023).
                     approval=(AutoDenyApproval()
-                              if self.spec.approval.policy == "cli" else None),
+                              if self.spec.approval.policy in ("cli", "deferred")
+                              else None),
                     client=self._client_factory(), registry=self._registry,
                     stream=stream, run_id=run_id,
                 )

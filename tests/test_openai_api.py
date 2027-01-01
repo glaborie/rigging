@@ -457,13 +457,15 @@ def test_streaming_waits_for_output_guardrails(tmp_path):
 # ---------------------------------------------------------------- no approvals
 
 
-def test_a_side_effecting_tool_is_denied_without_an_approval_channel(tmp_path):
+@pytest.mark.parametrize("policy", ["cli", "deferred"])
+def test_a_side_effecting_tool_is_denied_without_an_approval_channel(tmp_path, policy):
     """Hard rule 4 through the new surface: the loop denies, and says so.
 
-    The manifest's policy is `cli`; serving it verbatim would block a request
-    thread on a terminal prompt. The bridge passes `AutoDenyApproval` instead, so
-    the refund is attempted, refused and recorded — and the answer is the denial,
-    not a claim that money moved.
+    The manifest's policy is `cli` (a terminal prompt nobody can see) or
+    `deferred` (a parked run with no approval channel on this surface). The
+    bridge passes `AutoDenyApproval` instead, so the refund is attempted,
+    refused and recorded — and the answer is the denial, not a claim that money
+    moved.
 
     The spec and tool live here on purpose: the demo manifest's `refund_window`
     guardrail reads the gitignored `examples/b2b-support/demo.db`, which CI does
@@ -483,7 +485,7 @@ def test_a_side_effecting_tool_is_denied_without_an_approval_channel(tmp_path):
     spec_path.write_text(yaml.safe_dump({
         "name": "refund-agent", "model": "fake", "system_prompt": "be terse",
         "limits": {"max_steps": 4}, "tools": ["refund"],
-        "approval": {"policy": "cli", "side_effecting_tools": ["refund"]},
+        "approval": {"policy": policy, "side_effecting_tools": ["refund"]},
     }))
     fake = FakeClient([
         {"content": "", "tool_calls": [{"id": "c1", "name": "refund",
@@ -497,7 +499,9 @@ def test_a_side_effecting_tool_is_denied_without_an_approval_channel(tmp_path):
                            json=_completion([{"role": "user", "content": "refund 10"}],
                                             model="refund-agent"))
     assert response.status_code == 200
-    assert "denied" in response.json()["choices"][0]["message"]["content"]
+    body = response.json()
+    assert body["rigging"]["status"] != "pending_approval"
+    assert "denied" in body["choices"][0]["message"]["content"]
 
     log = EventLog(tmp_path / "runs.db")
     try:
