@@ -182,6 +182,76 @@ def test_a_second_turn_while_one_is_running_is_409(tmp_path):
     assert response.json()["error"]["type"] == "turn_in_progress"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_concurrent_turns_of_one_conversation_claim_it_once(tmp_path, monkeypatch,
+                                                            stream):
+    """Issue #30: streaming must claim before returning, and both routes must win once."""
+    from rigging.events import EventLog
+
+    gate = threading.Event()
+
+    class SlowComplete(FakeClient):
+        def complete(self, request):
+            gate.wait(10)
+            return super().complete(request)
+
+    class SlowStream(StreamingFake):
+        def stream(self, request, on_error=None):
+            gate.wait(10)
+            return super().stream(request, on_error=on_error)
+
+    if stream:
+        client = _plain_bridge(tmp_path, SlowStream(["ok"]))
+    else:
+        client = _plain_bridge(tmp_path, SlowComplete([{"content": "one"},
+                                                       {"content": "two"}]))
+    api = _app(tmp_path, client)
+
+    barrier = threading.Barrier(2)
+    lock = threading.Lock()
+    calls = 0
+    original = EventLog.start_session
+
+    def start_session(self, *args, **kwargs):
+        nonlocal calls
+        with lock:
+            calls += 1
+            mine = calls
+        if mine <= 2:
+            barrier.wait(timeout=5)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(EventLog, "start_session", start_session)
+    results: list[int] = []
+
+    def submit(prompt):
+        response = api.post(
+            "/v1/chat/completions", headers=HEADERS,
+            json=_completion([{"role": "user", "content": prompt}], stream=stream,
+                             model="hello"),
+        )
+        results.append(response.status_code)
+
+    threads = [threading.Thread(target=submit, args=(prompt,))
+               for prompt in ("first", "second")]
+    for thread in threads:
+        thread.start()
+    # One request must be refused while the winner is still inside the model call.
+    deadline = time.monotonic() + 5
+    while not results and time.monotonic() < deadline:
+        time.sleep(0.01)
+    gate.set()
+    for thread in threads:
+        thread.join(10)
+
+    assert sorted(results) == [200, 409]
+    with EventLog(tmp_path / "runs.db") as log:
+        session_id = client.session_id(CONVERSATION)
+        roots = [row for row in log.runs(session_id=session_id)
+                 if row["parent_run_id"] is None]
+        assert len(roots) == 1
+
+
 def test_history_from_the_client_is_sent_as_history(tmp_path):
     bridge = _bridge(tmp_path, [{"content": "ok"}])
     client = _app(tmp_path, bridge)
@@ -282,7 +352,7 @@ def test_a_run_error_detail_is_not_returned(tmp_path):
     bridge = _bridge(tmp_path, [{"content": "ok"}])
     client = _app(tmp_path, bridge)
 
-    def boom(turn, body):
+    def boom(turn, body, **kwargs):
         raise TurnFailed("internal detail: sk-do-not-echo")
 
     bridge.complete = boom  # type: ignore[method-assign]
@@ -395,7 +465,7 @@ def test_a_budget_final_answer_is_not_lost_after_streamed_text(tmp_path):
     """The exhaustion answer is a second, non-streamed call; deliver it too."""
     bridge = _plain_bridge(tmp_path, None)
 
-    def fake_turn(prompt, history, session_id, stream=None, **_kwargs):
+    def fake_turn(prompt, history, session_id, stream=None, **kwargs):
         stream(ModelDelta(text="checking… "))
         return RunResult(run_id="r_x", status="budget_exhausted",
                          output="here is what I have")

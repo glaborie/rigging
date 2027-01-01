@@ -98,16 +98,21 @@ class ChatRunner:
         self._pending: dict[str, _Pending] = {}
         self._lock = threading.Lock()
 
-    def start(self, prompt: str, session_id: str | None = None) -> tuple[str, str]:
-        """Open the session and the run, then start the turn. Returns ids."""
+    def start(self, prompt: str, session_id: str | None = None) -> tuple[str, str] | None:
+        """Open the session and the run, then start the turn.
+
+        Returns ids, or `None` when a turn of the session is already running.
+        """
         log = EventLog(self.db)
         try:
             sid = log.start_session(session_id, title=self.spec.name,
                                     spec_hash=self.spec.spec_hash)
-            run_id = log.start_run(session_id=sid, spec_hash=self.spec.spec_hash,
+            run_id = log.claim_run(session_id=sid, spec_hash=self.spec.spec_hash,
                                    model=self.spec.model)
         finally:
             log.close()
+        if run_id is None:
+            return None
         threading.Thread(
             target=self._turn, args=(prompt, sid, run_id), name=f"rigging-{run_id}",
             daemon=True,
