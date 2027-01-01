@@ -1057,6 +1057,12 @@ def resume_run(spec: AgentSpec, run_id: str, *, approved: bool, approver: str,
             return RunResult(run_id=run_id, status="cancelled",
                              usage=log.usage(run_id), steps=_model_steps(log, run_id))
 
+        if row["spec_hash"] != spec.spec_hash:
+            raise RiggingError(
+                f"run {run_id!r} was started under spec_hash {row['spec_hash']!r} but "
+                f"the loaded manifest hashes to {spec.spec_hash!r}; refusing to resume "
+                "under a different manifest")
+
         arguments = pending.get("arguments") or {}
         digest = pending.get("arguments_sha256")
         if digest and digest != _arguments_digest(arguments):
