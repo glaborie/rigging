@@ -6,6 +6,7 @@ Offline by rule: TestClient runs the app in-process and the client is a
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
 
@@ -177,6 +178,62 @@ def test_a_turn_is_refused_while_the_session_is_busy(tmp_path):
     res = api.post("/api/chat", json={"prompt": "hi", "session_id": sid}, headers=AUTH)
     assert res.status_code == 409
     assert "still running" in res.json()["detail"]
+
+
+def test_concurrent_turns_of_one_session_claim_it_once(tmp_path, monkeypatch):
+    """Issue #30: check and insert are one atomic claim, not a raced pair."""
+    gate = threading.Event()
+
+    class SlowFake(FakeClient):
+        def complete(self, request):
+            gate.wait(10)
+            return super().complete(request)
+
+    api, db = _app(tmp_path, SlowFake([{"role": "assistant", "content": "one"},
+                                       {"role": "assistant", "content": "two"}]))
+    with EventLog(db) as log:
+        sid = log.start_session(title="shared")
+
+    barrier = threading.Barrier(2)
+    lock = threading.Lock()
+    calls = 0
+    original = EventLog.start_session
+
+    def start_session(self, *args, **kwargs):
+        nonlocal calls
+        with lock:
+            calls += 1
+            mine = calls
+        if mine <= 2:
+            barrier.wait(timeout=5)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(EventLog, "start_session", start_session)
+    results: list[int] = []
+    accepted: list[str] = []
+
+    def submit(prompt):
+        response = api.post("/api/chat",
+                            json={"prompt": prompt, "session_id": sid}, headers=AUTH)
+        results.append(response.status_code)
+        if response.status_code == 202:
+            accepted.append(response.json()["run_id"])
+
+    threads = [threading.Thread(target=submit, args=(prompt,))
+               for prompt in ("first", "second")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    gate.set()
+
+    assert sorted(results) == [202, 409]
+    assert len(accepted) == 1
+    _wait(api, accepted[0], "run_finished")
+    with EventLog(db) as log:
+        roots = [row for row in log.runs(session_id=sid)
+                 if row["parent_run_id"] is None]
+        assert len(roots) == 1
 
 
 def test_chat_refuses_to_exist_without_a_token(tmp_path):

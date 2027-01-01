@@ -220,9 +220,27 @@ class OpenAIBridge:
 
     # ------------------------------------------------------------------- answer
 
-    def complete(self, turn: PreparedTurn, body: ChatCompletionRequest) -> dict[str, Any]:
+    def claim(self, turn: PreparedTurn) -> str | None:
+        """Open the session and its run before a response starts.
+
+        Returns `None` when a turn is already running for this conversation: the
+        claim is one atomic check-and-insert (issue #30), so two concurrent
+        requests cannot both start a turn. Streaming must claim here because a
+        generator does not run until the response is iterated.
+        """
+        log = EventLog(self.db)
+        try:
+            sid = log.start_session(turn.session_id, title=self.spec.name,
+                                    spec_hash=self.spec.spec_hash)
+            return log.claim_run(session_id=sid, spec_hash=self.spec.spec_hash,
+                                 model=self.spec.model)
+        finally:
+            log.close()
+
+    def complete(self, turn: PreparedTurn, body: ChatCompletionRequest, *,
+                 run_id: str | None = None) -> dict[str, Any]:
         """One turn, as a `chat.completion` object."""
-        result = self._turn(turn.prompt, turn.history, turn.session_id)
+        result = self._turn(turn.prompt, turn.history, turn.session_id, run_id=run_id)
         content = _content(result)
         return {
             "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
@@ -240,8 +258,8 @@ class OpenAIBridge:
                         "status": result.status},
         }
 
-    def stream(self, turn: PreparedTurn,
-               body: ChatCompletionRequest) -> Iterator[str]:
+    def stream(self, turn: PreparedTurn, body: ChatCompletionRequest, *,
+               run_id: str | None = None) -> Iterator[str]:
         """One turn, as `chat.completion.chunk` SSE frames.
 
         With no `on_output` guardrail the model's deltas are forwarded as they
@@ -255,7 +273,7 @@ class OpenAIBridge:
         include_usage = bool(body.stream_options
                              and body.stream_options.get("include_usage"))
         if self.spec.guardrails.on_output:
-            yield from self._buffered_stream(turn, include_usage)
+            yield from self._buffered_stream(turn, include_usage, run_id)
             return
 
         events: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -267,7 +285,7 @@ class OpenAIBridge:
         def work() -> None:
             try:
                 events.put(("done", self._turn(turn.prompt, turn.history,
-                                               turn.session_id, emit)))
+                                               turn.session_id, emit, run_id=run_id)))
             except Exception as exc:  # handed to the stream, not raised here
                 events.put(("error", exc))
 
@@ -312,14 +330,16 @@ class OpenAIBridge:
             yield "data: [DONE]\n\n"
             return
 
-    def _buffered_stream(self, turn: PreparedTurn, include_usage: bool) -> Iterator[str]:
+    def _buffered_stream(self, turn: PreparedTurn, include_usage: bool,
+                         run_id: str | None = None) -> Iterator[str]:
         """Run first, then stream the answer the guardrails approved."""
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
         yield _chunk(completion_id, created, self.model_id,
                      {"role": "assistant", "content": ""}, None)
         try:
-            result = self._turn(turn.prompt, turn.history, turn.session_id)
+            result = self._turn(turn.prompt, turn.history, turn.session_id,
+                                run_id=run_id)
         except Exception as exc:  # a frame, not a broken connection
             yield _error_frame(exc)
             yield "data: [DONE]\n\n"
@@ -335,7 +355,8 @@ class OpenAIBridge:
     # --------------------------------------------------------------------- turn
 
     def _turn(self, prompt: str, history: list[Message], session_id: str,
-              stream: Callable[[ModelDelta], None] | None = None) -> RunResult:
+              stream: Callable[[ModelDelta], None] | None = None,
+              run_id: str | None = None) -> RunResult:
         log = EventLog(self.db)
         try:
             sid = log.start_session(session_id, title=self.spec.name,
@@ -345,7 +366,7 @@ class OpenAIBridge:
             # guardrail cannot leave a row saying "running" forever. The insert is
             # idempotent: `run_agent` confirms this id rather than opening another.
             run_id = log.start_run(session_id=sid, spec_hash=self.spec.spec_hash,
-                                   model=self.spec.model)
+                                   model=self.spec.model, run_id=run_id)
             try:
                 result = run_agent(
                     self.spec, prompt, log=log, session_id=sid, history=history,
