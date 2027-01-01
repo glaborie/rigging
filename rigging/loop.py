@@ -34,6 +34,7 @@ from rigging.events import EventLog
 from rigging.manifest import AgentSpec
 from rigging.pricing import PriceTable
 from rigging.protocols import Allow, Deny, Transform, Verdict
+from rigging.redact import redact_text
 from rigging.registry import DEFAULT_REGISTRY, Registry
 from rigging.skills import FilesystemSkillResolver
 from rigging.types import (
@@ -1158,21 +1159,18 @@ def _finish_call(
     )
     if isinstance(verdict, Transform):
         result = result.model_copy(update={"content": verdict.value})
-    log.append(
-        run_id,
-        "tool_result",
-        {
-            "call_id": result.call_id,
-            "name": result.name,
-            "content": result.content,
-            "is_error": result.is_error,
-            "denied": result.denied,
-            "duration_ms": result.duration_ms,
-        },
-    )
-    return Message(
-        role="tool", tool_call_id=result.call_id, name=result.name, content=result.content
-    )
+    # Spans end after the guardrail with the transformed content, and pass the
+    # same stateless redaction floor as the log: pii_redaction has no
+    # on_tool_result hook, so raw tool output would otherwise reach the traces.
+    _end_span(agent, job.span, {"rigging.tool.denied": result.denied,
+                                "rigging.tool.is_error": result.is_error,
+                                **_content(agent.spec,
+                                           output_value=redact_text(result.content))})
+    log.append(run_id, "tool_result", {"call_id": result.call_id, "name": result.name,
+                                       "content": result.content, "is_error": result.is_error,
+                                       "denied": result.denied, "duration_ms": result.duration_ms})
+    return Message(role="tool", tool_call_id=result.call_id, name=result.name,
+                   content=result.content)
 
 
 def _execute_call(
