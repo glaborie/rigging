@@ -63,6 +63,7 @@ class Message(BaseModel):
     tool_call_id: str | None = None
     name: str | None = None
     reasoning: str | None = None
+    is_error: bool = False
 
     def to_wire(self) -> dict[str, Any]:
         """OpenAI chat-completions shape. Reasoning is deliberately not re-sent."""

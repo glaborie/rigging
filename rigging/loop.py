@@ -919,7 +919,7 @@ def _finish_call(job: _CallJob, result: ToolResult, agent: Assembled, log: Event
                                        "content": result.content, "is_error": result.is_error,
                                        "denied": result.denied, "duration_ms": result.duration_ms})
     return Message(role="tool", tool_call_id=result.call_id, name=result.name,
-                   content=result.content)
+                   content=result.content, is_error=result.is_error)
 
 
 def _execute_call(call: ToolCall, tools: dict[str, Any], agent: Assembled, log: EventLog,
