@@ -108,46 +108,59 @@ def project_escalations(conn: sqlite3.Connection, limit: int = 50) -> list[dict[
     return out
 
 
+# A pending approval is an `approval_pending` event with no `approval_verdict`
+# for the same `approval_id`, on a run whose status is still `pending_approval`
+# (ADR-0029). Answered rows are excluded in SQL so the scan stays bounded by the
+# queue, not the whole log, and the limit applies in the query.
+_PENDING_APPROVALS = (
+    "SELECT e.run_id, e.ts, e.payload, r.session_id, s.title"
+    " FROM run_events e JOIN runs r ON r.run_id = e.run_id"
+    " LEFT JOIN sessions s ON s.session_id = r.session_id"
+    " WHERE e.type = 'approval_pending' AND r.status = 'pending_approval'"
+    " AND NOT EXISTS (SELECT 1 FROM run_events v WHERE v.type = 'approval_verdict'"
+    " AND json_extract(v.payload, '$.approval_id') = json_extract(e.payload, '$.approval_id'))"
+)
+
+
+def _approval_row(row: sqlite3.Row, now: float) -> dict[str, Any]:
+    payload = json.loads(row["payload"])
+    expires_at = payload.get("expires_at")
+    return {
+        **payload,
+        "run_id": row["run_id"],
+        "session_id": row["session_id"],
+        "session_title": row["title"],
+        "created_at": payload.get("created_at") or row["ts"],
+        "age_s": max(0.0, now - float(payload.get("created_at") or row["ts"])),
+        "expired": bool(expires_at is not None and now >= float(expires_at)),
+    }
+
+
 def project_approvals(conn: sqlite3.Connection, limit: int = 50,
                       *, now: float | None = None) -> list[dict[str, Any]]:
     """Approvals waiting for a human, newest first — a queue like escalations.
 
-    A pending approval is an `approval_pending` event with no `approval_verdict`
-    for the same `approval_id`, on a run whose status is still `pending_approval`
-    (ADR-0029). Expired ones are listed, not hidden: a request nobody answered is
-    exactly what an operator needs to see, and the TTL only decides at resume.
+    Expired ones are listed, not hidden: a request nobody answered is exactly
+    what an operator needs to see, and the TTL only decides at resume.
     """
     limit = max(1, min(int(limit), 200))
     now = time.time() if now is None else now
-    answered = {
-        json.loads(row["payload"]).get("approval_id")
-        for row in conn.execute("SELECT payload FROM run_events WHERE type='approval_verdict'")
-    }
-    out: list[dict[str, Any]] = []
     rows = conn.execute(
-        "SELECT e.run_id, e.ts, e.payload, r.session_id, s.title"
-        " FROM run_events e JOIN runs r ON r.run_id = e.run_id"
-        " LEFT JOIN sessions s ON s.session_id = r.session_id"
-        " WHERE e.type = 'approval_pending' AND r.status = 'pending_approval'"
-        " ORDER BY e.ts DESC, e.rowid DESC",
+        _PENDING_APPROVALS + " ORDER BY e.ts DESC, e.rowid DESC LIMIT ?", (limit,),
     )
-    for row in rows:
-        payload = json.loads(row["payload"])
-        if payload.get("approval_id") in answered:
-            continue
-        expires_at = payload.get("expires_at")
-        out.append({
-            **payload,
-            "run_id": row["run_id"],
-            "session_id": row["session_id"],
-            "session_title": row["title"],
-            "created_at": payload.get("created_at") or row["ts"],
-            "age_s": max(0.0, now - float(payload.get("created_at") or row["ts"])),
-            "expired": bool(expires_at is not None and now >= float(expires_at)),
-        })
-        if len(out) >= limit:
-            break
-    return out
+    return [_approval_row(row, now) for row in rows]
+
+
+def project_approval(conn: sqlite3.Connection, approval_id: str,
+                     *, now: float | None = None) -> dict[str, Any] | None:
+    """One pending approval by id, regardless of how long the queue is."""
+    now = time.time() if now is None else now
+    row = conn.execute(
+        _PENDING_APPROVALS + " AND json_extract(e.payload, '$.approval_id') = ?"
+        " ORDER BY e.ts DESC, e.rowid DESC LIMIT 1",
+        (approval_id,),
+    ).fetchone()
+    return _approval_row(row, now) if row else None
 
 
 class EventLog:
@@ -342,6 +355,10 @@ class EventLog:
     def approvals(self, *, limit: int = 50) -> list[dict[str, Any]]:
         """Projection: side-effecting calls waiting for a human (ADR-0029)."""
         return project_approvals(self._db, limit)
+
+    def find_approval(self, approval_id: str) -> dict[str, Any] | None:
+        """Projection: one waiting approval by id, even past the list limit."""
+        return project_approval(self._db, approval_id)
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         row = self._db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()

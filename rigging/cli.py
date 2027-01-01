@@ -396,8 +396,7 @@ def cmd_approve(args: argparse.Namespace) -> int:
     spec: AgentSpec = _with_overrides(
         load_manifest(args.manifest, defaults_path=args.defaults), args)
     with EventLog(args.db or settings.db_path) as log:
-        match = next((row for row in log.approvals(limit=200)
-                      if row.get("approval_id") == args.approval_id), None)
+        match = log.find_approval(args.approval_id)
         if match is None:
             print(f"no pending approval {args.approval_id!r}", file=sys.stderr)
             return 1

@@ -21,7 +21,7 @@ from rigging.loop import resume_run, run_agent
 from rigging.manifest import AgentSpec, ApprovalCfg, Limits
 from rigging.registry import Registry
 from rigging.testing import FakeClient
-from rigging.types import Message, ModelResponse, ToolCall, Usage
+from rigging.types import Message, ModelResponse, RunResult, ToolCall, Usage
 
 
 def _resp(content: str = "", calls: list[ToolCall] | None = None) -> ModelResponse:
@@ -262,3 +262,86 @@ def test_an_edited_request_cannot_turn_into_another_approval(tmp_path: Path) -> 
         resume_run(_spec(), first.run_id, approved=True, approver="a",
                    registry=_registry(counts), client=client, log=log)
     assert counts == {}
+
+
+# ------------------------------------------------------------------ large queue
+
+def _seed_pending(log: EventLog, count: int) -> list[tuple[str, str]]:
+    """Write ``count`` parked approvals directly; the loop is not under test."""
+    out: list[tuple[str, str]] = []
+    for i in range(count):
+        run_id = log.start_run(model="fake")
+        approval_id = f"ap_{i:04d}"
+        log.append(run_id, "approval_pending", {
+            "approval_id": approval_id, "call_id": f"c{i}", "tool": "refund",
+            "arguments": {"amount": i}, "reason": "side effect",
+        })
+        log.finish_run(run_id, "pending_approval")
+        out.append((approval_id, run_id))
+    return out
+
+
+def test_oldest_approval_beyond_200_is_found_and_the_list_stays_bounded(tmp_path: Path) -> None:
+    with EventLog(tmp_path / "r.db") as log:
+        seeded = _seed_pending(log, 201)
+        oldest_id, oldest_run = seeded[0]
+        listing = log.approvals(limit=200)
+        found = log.find_approval(oldest_id)
+        missing = log.find_approval("ap_nope")
+        log.decide_approval(oldest_run, oldest_id, approved=True, approver="alice")
+        after = log.find_approval(oldest_id)
+
+    assert len(listing) == 200
+    assert oldest_id not in {row["approval_id"] for row in listing}
+    assert found is not None and found["run_id"] == oldest_run
+    assert found["approval_id"] == oldest_id
+    assert missing is None
+    assert after is None
+
+
+def test_cli_approve_answers_an_approval_older_than_the_newest_200(
+    tmp_path: Path, monkeypatch: Any, capsys: Any,
+) -> None:
+    from rigging import cli
+
+    db = tmp_path / "r.db"
+    with EventLog(db) as log:
+        oldest_id, oldest_run = _seed_pending(log, 201)[0]
+
+    seen: dict[str, Any] = {}
+
+    def fake_resume(spec: Any, run_id: str, **kw: Any) -> RunResult:
+        seen.update(run_id=run_id, **kw)
+        return RunResult(run_id=run_id, status="ok")
+
+    monkeypatch.setattr(cli, "load_manifest", lambda *a, **k: _spec())
+    monkeypatch.setattr("rigging.loop.resume_run", fake_resume)
+
+    assert cli.main(["approve", "agent.yaml", oldest_id, "--db", str(db)]) == 0
+    assert seen["run_id"] == oldest_run
+    assert seen["approved"] is True
+    assert "no pending approval" not in capsys.readouterr().err
+
+
+def test_service_answer_deferred_answers_an_approval_older_than_the_newest_200(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    from rigging.service.chat import ChatRunner
+
+    db = tmp_path / "r.db"
+    with EventLog(db) as log:
+        oldest_id, oldest_run = _seed_pending(log, 201)[0]
+
+    seen: dict[str, Any] = {}
+
+    def fake_resume(spec: Any, run_id: str, **kw: Any) -> RunResult:
+        seen.update(run_id=run_id, **kw)
+        return RunResult(run_id=run_id, status="ok")
+
+    monkeypatch.setattr("rigging.loop.resume_run", fake_resume)
+    runner = ChatRunner(_spec(), str(db), client_factory=lambda: FakeClient([]))
+    result = runner.answer_deferred(oldest_id, approved=True, approver="alice")
+
+    assert result.run_id == oldest_run
+    assert seen["run_id"] == oldest_run
+    assert seen["approved"] is True
