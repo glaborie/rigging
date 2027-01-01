@@ -56,7 +56,10 @@ are both the loop's job; nothing outside it decides anything.
 - **Resume is `resume_run(spec, run_id, grant)`.** It refuses unless the run is
   `pending_approval`, an `approval_pending` exists, no `approval_verdict` for that
   id exists, and the stored arguments still hash to what the grant was issued
-  against. It then appends `approval_verdict` (with the approver label), writes
+  against. `arguments_sha256` is computed over the post-redaction arguments that
+  `redact_event` actually stores, so PII-shaped arguments stay answerable and
+  resume executes the same representation it hashes. It then appends
+  `approval_verdict` (with the approver label), writes
   `run_resumed`, rebuilds `[system, *log.messages(run_id)]`, and continues the
   loop from the first unanswered tool call of the last `model_response` — same
   `run_id`, same session, same usage. **Prior tools are not re-executed**; that is
