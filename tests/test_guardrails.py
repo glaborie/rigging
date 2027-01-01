@@ -58,3 +58,42 @@ def test_commitment_needs_policy_support() -> None:
         ),
         Allow,
     )
+
+
+def test_commitment_ignores_system_prompt_policy_words() -> None:
+    g = CommitmentGuardrail()
+    system = Message(
+        role="system",
+        content="Policy answers must cite a passage; refunds are allowed within 30 days.",
+    )
+    assert isinstance(g.on_output("I will refund you $5,000.", [system]), Deny)
+
+
+def test_commitment_denies_on_no_match_fallback() -> None:
+    g = CommitmentGuardrail()
+    fallback = Message(
+        role="tool",
+        content="No policy passages matched. Say so rather than guessing.",
+    )
+    assert isinstance(g.on_output("I will refund you $5,000.", [fallback]), Deny)
+
+
+def test_commitment_ignores_failed_tool_results() -> None:
+    g = CommitmentGuardrail()
+    failed = Message(
+        role="tool",
+        content="Policy: refunds are permitted within 30 days",
+        is_error=True,
+    )
+    assert isinstance(g.on_output("I will refund you $5,000.", [failed]), Deny)
+
+
+def test_commitment_allows_real_policy_passage() -> None:
+    g = CommitmentGuardrail()
+    passage = Message(
+        role="tool",
+        name="search_policies",
+        content="[REF-001] (policies/REF-001.md, score 0.90)\n"
+        "A business customer may request a refund within **30 calendar days** of the delivery date.",
+    )
+    assert isinstance(g.on_output("I will refund the full amount.", [passage]), Allow)
