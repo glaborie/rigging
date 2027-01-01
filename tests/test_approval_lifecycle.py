@@ -166,6 +166,29 @@ def test_resume_continues_the_transcript_instead_of_replaying_it(tmp_path: Path)
     assert sum(1 for m in history if m.role == "system") == 1
 
 
+def test_resume_keeps_the_earlier_turns_of_the_session(tmp_path: Path) -> None:
+    """Turn 1 facts survive a turn-2 park and resume (issue #25)."""
+    counts: dict[str, int] = {}
+    client = FakeClient([_resp("noted: ORD-42"), _refund(), _resp("done")])
+    reg = _registry(counts)
+    with EventLog(tmp_path / "r.db") as log:
+        spec = _spec()
+        run_agent(spec, "my order is ORD-42", registry=reg, client=client,
+                  log=log, session_id="s1")
+        history = log.session_messages("s1")
+        second = run_agent(spec, "refund it", registry=reg, client=client,
+                           log=log, session_id="s1", history=history)
+        assert second.status == "pending_approval"
+        resumed = resume_run(spec, second.run_id, approved=True, approver="alice",
+                             registry=reg, client=client, log=log)
+
+    assert resumed.status == "ok"
+    sent = client.requests[-1].messages
+    assert [m.role for m in sent] == ["user", "assistant", "user", "assistant", "tool"]
+    assert sent[0].content == "my order is ORD-42"
+    assert sent[2].content == "refund it"
+
+
 def test_denying_resumes_with_a_denial_and_no_side_effect(tmp_path: Path) -> None:
     counts: dict[str, int] = {}
     client = FakeClient([_refund(), _resp("understood")])
