@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import json
 
+import pytest
 import yaml
 
+from rigging.errors import ManifestError
 from rigging.events import EventLog
 from rigging.loop import run_agent
 from rigging.manifest import load_manifest
@@ -536,3 +538,28 @@ def test_langfuse_exporter_repeats_trace_attributes_on_every_span():
         assert span.attributes["langfuse.user.id"] == "u_1"
         assert span.attributes["langfuse.trace.metadata.tools_called"] == "refund_order"
     assert child.attributes["gen_ai.tool.name"] == "escalate_to_human"
+
+
+def test_error_before_the_first_step_still_ends_the_run_and_closes_exporters(
+    tmp_path, monkeypatch
+):
+    """A missing system_prompt_file must not leave status='running' or exporters open."""
+    exporter = RecordingExporter()
+    _patched_exporters(monkeypatch, exporter)
+    spec = _spec(
+        tmp_path,
+        system_prompt_file="missing.txt",
+        observability={"exporters": ["console"]},
+    )
+    with EventLog(tmp_path / "e.db") as log:
+        with pytest.raises(ManifestError, match="system_prompt_file not found"):
+            run_agent(spec, "go", log=log, client=FakeClient([]))
+        row = log.runs()[0]
+        events = list(log.events(row["run_id"]))
+
+    assert row["status"] == "error"
+    assert exporter.closed is True
+    finished = [e for e in events if e["type"] == "run_finished"]
+    assert len(finished) == 1
+    assert finished[0]["payload"]["status"] == "error"
+    assert "system_prompt_file not found" in finished[0]["payload"]["error"]
