@@ -345,7 +345,8 @@ class EventLog:
             elif ev["type"] == "tool_result":
                 p = ev["payload"]
                 out.append(Message(role="tool", name=p.get("name"),
-                                   tool_call_id=p.get("call_id"), content=p.get("content", "")))
+                                   tool_call_id=p.get("call_id"), content=p.get("content", ""),
+                                   is_error=p.get("is_error", False)))
         return out
 
     def session_messages(self, session_id: str) -> list[Message]:

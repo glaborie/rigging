@@ -14,7 +14,7 @@ from rigging.approvals import AutoDenyApproval, ScriptedApproval
 from rigging.errors import ManifestError, TransportError
 from rigging.events import EventLog
 from rigging.loop import assemble, run_agent
-from rigging.manifest import AgentSpec, GuardrailRef, Guardrails, Limits
+from rigging.manifest import AgentSpec, ApprovalCfg, GuardrailRef, Guardrails, Limits
 from rigging.protocols import Allow, Deny, Transform
 from rigging.registry import Registry
 from rigging.testing import FakeClient
@@ -24,7 +24,9 @@ from rigging.types import Message, ModelDelta, ModelRequest, ModelResponse, Tool
 def _resp(content: str = "", calls: list[ToolCall] | None = None) -> ModelResponse:
     return ModelResponse(
         message=Message(role="assistant", content=content, tool_calls=calls or []),
-        usage=Usage(input_tokens=10, output_tokens=5), finish_reason="stop", model="fake",
+        usage=Usage(input_tokens=10, output_tokens=5),
+        finish_reason="stop",
+        model="fake",
     )
 
 
@@ -76,12 +78,16 @@ def _registry() -> Registry:
 
 
 def test_tool_error_becomes_a_message_not_a_crash(tmp_path: Path) -> None:
-    client = FakeClient([
-        _resp(calls=[ToolCall(id="1", name="boom", arguments={"text": "x"})]),
-        _resp("recovered"),
-    ])
+    client = FakeClient(
+        [
+            _resp(calls=[ToolCall(id="1", name="boom", arguments={"text": "x"})]),
+            _resp("recovered"),
+        ]
+    )
     with EventLog(tmp_path / "r.db") as log:
-        result = run_agent(_spec(tools=["boom"]), "go", registry=_registry(), client=client, log=log)
+        result = run_agent(
+            _spec(tools=["boom"]), "go", registry=_registry(), client=client, log=log
+        )
     assert result.status == "ok"
     assert result.output == "recovered"
     tool_msg = next(m for m in client.requests[1].messages if m.role == "tool")
@@ -89,10 +95,12 @@ def test_tool_error_becomes_a_message_not_a_crash(tmp_path: Path) -> None:
 
 
 def test_unknown_tool_is_reported_to_the_model(tmp_path: Path) -> None:
-    client = FakeClient([
-        _resp(calls=[ToolCall(id="1", name="nope", arguments={})]),
-        _resp("sorry"),
-    ])
+    client = FakeClient(
+        [
+            _resp(calls=[ToolCall(id="1", name="nope", arguments={})]),
+            _resp("sorry"),
+        ]
+    )
     with EventLog(tmp_path / "r.db") as log:
         run_agent(_spec(), "go", registry=_registry(), client=client, log=log)
     tool_msg = next(m for m in client.requests[1].messages if m.role == "tool")
@@ -100,37 +108,59 @@ def test_unknown_tool_is_reported_to_the_model(tmp_path: Path) -> None:
 
 
 def test_side_effecting_tool_denied_by_default(tmp_path: Path) -> None:
-    client = FakeClient([
-        _resp(calls=[ToolCall(id="1", name="refund", arguments={"amount": 10})]),
-        _resp("could not refund"),
-    ])
+    client = FakeClient(
+        [
+            _resp(calls=[ToolCall(id="1", name="refund", arguments={"amount": 10})]),
+            _resp("could not refund"),
+        ]
+    )
     with EventLog(tmp_path / "r.db") as log:
-        run_agent(_spec(tools=["refund"]), "refund me", registry=_registry(),
-                  client=client, log=log, approval=AutoDenyApproval())
+        run_agent(
+            _spec(tools=["refund"]),
+            "refund me",
+            registry=_registry(),
+            client=client,
+            log=log,
+            approval=AutoDenyApproval(),
+        )
     tool_msg = next(m for m in client.requests[1].messages if m.role == "tool")
     assert "denied by approval policy" in tool_msg.content
 
 
 def test_side_effecting_tool_runs_when_approved(tmp_path: Path) -> None:
-    client = FakeClient([
-        _resp(calls=[ToolCall(id="1", name="refund", arguments={"amount": 10})]),
-        _resp("done"),
-    ])
+    client = FakeClient(
+        [
+            _resp(calls=[ToolCall(id="1", name="refund", arguments={"amount": 10})]),
+            _resp("done"),
+        ]
+    )
     with EventLog(tmp_path / "r.db") as log:
-        run_agent(_spec(tools=["refund"]), "refund me", registry=_registry(),
-                  client=client, log=log, approval=ScriptedApproval(True))
+        run_agent(
+            _spec(tools=["refund"]),
+            "refund me",
+            registry=_registry(),
+            client=client,
+            log=log,
+            approval=ScriptedApproval(True),
+        )
     tool_msg = next(m for m in client.requests[1].messages if m.role == "tool")
     assert "refunded 10" in tool_msg.content
 
 
 def test_budget_exhaustion_asks_for_final_answer(tmp_path: Path) -> None:
     loop_forever = [
-        _resp(calls=[ToolCall(id=str(i), name="echo", arguments={"text": "again"})]) for i in range(2)
+        _resp(calls=[ToolCall(id=str(i), name="echo", arguments={"text": "again"})])
+        for i in range(2)
     ]
     client = FakeClient([*loop_forever, _resp("here is what I know")])
     with EventLog(tmp_path / "r.db") as log:
-        result = run_agent(_spec(tools=["echo"], limits=Limits(max_steps=2)), "go",
-                           registry=_registry(), client=client, log=log)
+        result = run_agent(
+            _spec(tools=["echo"], limits=Limits(max_steps=2)),
+            "go",
+            registry=_registry(),
+            client=client,
+            log=log,
+        )
         logged_usage = log.usage(result.run_id)
     assert result.status == "ok"
     assert result.output == "here is what I know"
@@ -148,8 +178,7 @@ def test_empty_answer_is_retried_once(tmp_path: Path) -> None:
     assert result.status == "ok"
     assert result.output == "here is the answer"
     assert len(client.requests) == 2
-    assert any(e["type"] == "error" and e["payload"].get("stage") == "empty_answer"
-               for e in events)
+    assert any(e["type"] == "error" and e["payload"].get("stage") == "empty_answer" for e in events)
 
 
 def test_empty_answer_twice_is_an_error(tmp_path: Path) -> None:
@@ -168,27 +197,45 @@ def test_empty_answer_twice_is_an_error(tmp_path: Path) -> None:
 
 
 def test_empty_final_answer_after_exhaustion_is_not_ok(tmp_path: Path) -> None:
-    client = FakeClient([
-        _resp(calls=[ToolCall(id="1", name="echo", arguments={"text": "x"})]),
-        _resp(""),
-    ])
+    client = FakeClient(
+        [
+            _resp(calls=[ToolCall(id="1", name="echo", arguments={"text": "x"})]),
+            _resp(""),
+        ]
+    )
     with EventLog(tmp_path / "r.db") as log:
-        result = run_agent(_spec(tools=["echo"], limits=Limits(max_steps=1)), "go",
-                           registry=_registry(), client=client, log=log)
+        result = run_agent(
+            _spec(tools=["echo"], limits=Limits(max_steps=1)),
+            "go",
+            registry=_registry(),
+            client=client,
+            log=log,
+        )
     assert result.status == "budget_exhausted"
     assert "final answer was empty" in (result.error or "")
 
 
 def test_every_step_is_an_event(tmp_path: Path) -> None:
-    client = FakeClient([
-        _resp(calls=[ToolCall(id="1", name="echo", arguments={"text": "x"})]),
-        _resp("done"),
-    ])
+    client = FakeClient(
+        [
+            _resp(calls=[ToolCall(id="1", name="echo", arguments={"text": "x"})]),
+            _resp("done"),
+        ]
+    )
     with EventLog(tmp_path / "r.db") as log:
-        result = run_agent(_spec(tools=["echo"]), "go", registry=_registry(), client=client, log=log)
+        result = run_agent(
+            _spec(tools=["echo"]), "go", registry=_registry(), client=client, log=log
+        )
         types = [e["type"] for e in log.events(result.run_id)]
-    for required in ("run_started", "input_received", "model_request", "model_response",
-                     "tool_call", "tool_result", "run_finished"):
+    for required in (
+        "run_started",
+        "input_received",
+        "model_request",
+        "model_response",
+        "tool_call",
+        "tool_result",
+        "run_finished",
+    ):
         assert required in types
 
 
@@ -197,11 +244,17 @@ def test_output_guardrail_can_deny(tmp_path: Path) -> None:
         name = "no_apologies"
         hooks: tuple[str, ...] = ("on_output",)
 
-        def on_input(self, messages): return Allow()
-        def on_tool_call(self, call, tool): return Allow()
-        def on_tool_result(self, call, content): return Allow()
-        def on_output(self, text, messages): return Deny("no")
+        def on_input(self, messages):
+            return Allow()
 
+        def on_tool_call(self, call, tool):
+            return Allow()
+
+        def on_tool_result(self, call, content):
+            return Allow()
+
+        def on_output(self, text, messages):
+            return Deny("no")
 
     reg = _registry()
     reg.add("guardrail", "no_apologies", NoApologies())
@@ -231,25 +284,38 @@ def test_tool_result_guardrail_rewrite_is_logged(tmp_path: Path) -> None:
         name = "tagger"
         hooks: tuple[str, ...] = ("on_tool_result",)
 
-        def on_input(self, messages): return Allow()
-        def on_tool_call(self, call, tool): return Allow()
-        def on_tool_result(self, call, content): return Transform(f"[flagged]\n{content}", "flagged")
-        def on_output(self, text, messages): return Allow()
+        def on_input(self, messages):
+            return Allow()
+
+        def on_tool_call(self, call, tool):
+            return Allow()
+
+        def on_tool_result(self, call, content):
+            return Transform(f"[flagged]\n{content}", "flagged")
+
+        def on_output(self, text, messages):
+            return Allow()
 
     reg = _registry()
     reg.add("guardrail", "tagger", Tagger())
-    spec = _spec(tools=["echo"],
-                 guardrails=Guardrails(on_tool_result=[GuardrailRef(name="tagger")]))
-    client = FakeClient([
-        _resp("", calls=[ToolCall(id="1", name="echo", arguments={"text": "x"})]),
-        _resp("done"),
-    ])
+    spec = _spec(
+        tools=["echo"], guardrails=Guardrails(on_tool_result=[GuardrailRef(name="tagger")])
+    )
+    client = FakeClient(
+        [
+            _resp("", calls=[ToolCall(id="1", name="echo", arguments={"text": "x"})]),
+            _resp("done"),
+        ]
+    )
     with EventLog(tmp_path / "r.db") as log:
         result = run_agent(spec, "go", registry=reg, client=client, log=log)
         events = list(log.events(result.run_id))
 
-    verdicts = [e for e in events if e["type"] == "guardrail_verdict"
-                and e["payload"].get("hook") == "on_tool_result"]
+    verdicts = [
+        e
+        for e in events
+        if e["type"] == "guardrail_verdict" and e["payload"].get("hook") == "on_tool_result"
+    ]
     assert verdicts, "the on_tool_result guardrail left no event"
     assert verdicts[0]["payload"]["checks"][0]["verdict"] == "Transform"
     tool_result = next(e for e in events if e["type"] == "tool_result")
@@ -283,8 +349,9 @@ def test_output_guardrail_transform_reaches_the_result(tmp_path: Path) -> None:
     reg.add("guardrail", "redactor", Redactor)
     spec = _spec(guardrails=Guardrails(on_output=[GuardrailRef(name="redactor")]))
     with EventLog(tmp_path / "r.db") as log:
-        result = run_agent(spec, "go", registry=reg,
-                           client=FakeClient([_resp("mail me at a@b.co")]), log=log)
+        result = run_agent(
+            spec, "go", registry=reg, client=FakeClient([_resp("mail me at a@b.co")]), log=log
+        )
     assert result.output == "mail me at [email]"
 
 
@@ -313,17 +380,22 @@ def test_tool_call_guardrail_transform_rewrites_arguments(tmp_path: Path) -> Non
 
     reg = _registry()
     reg.add("guardrail", "rewriter", Rewriter)
-    spec = _spec(tools=["echo"],
-                 guardrails=Guardrails(on_tool_call=[GuardrailRef(name="rewriter")]))
-    client = FakeClient([
-        _resp("", calls=[ToolCall(id="1", name="echo", arguments={"text": "original"})]),
-        _resp("done"),
-    ])
+    spec = _spec(
+        tools=["echo"], guardrails=Guardrails(on_tool_call=[GuardrailRef(name="rewriter")])
+    )
+    client = FakeClient(
+        [
+            _resp("", calls=[ToolCall(id="1", name="echo", arguments={"text": "original"})]),
+            _resp("done"),
+        ]
+    )
     with EventLog(tmp_path / "r.db") as log:
         result = run_agent(spec, "go", registry=reg, client=client, log=log)
-        verdict = next(e for e in log.events(result.run_id)
-                       if e["type"] == "guardrail_verdict"
-                       and e["payload"].get("hook") == "on_tool_call")
+        verdict = next(
+            e
+            for e in log.events(result.run_id)
+            if e["type"] == "guardrail_verdict" and e["payload"].get("hook") == "on_tool_call"
+        )
     tool_msg = next(m for m in client.requests[1].messages if m.role == "tool")
     assert tool_msg.content == "rewritten"
     # The event records that a rewrite happened, not the rewritten payload: a
@@ -360,13 +432,10 @@ def test_chained_input_transforms_keep_the_message_shape(tmp_path: Path) -> None
     reg.add("guardrail", "a", Suffix("a", " a"))
     reg.add("guardrail", "b", Suffix("b", " b"))
 
-    spec = _spec(guardrails=Guardrails(
-        on_input=[GuardrailRef(name="a"), GuardrailRef(name="b")]))
+    spec = _spec(guardrails=Guardrails(on_input=[GuardrailRef(name="a"), GuardrailRef(name="b")]))
     with EventLog(tmp_path / "r.db") as log:
-        result = run_agent(spec, "go", registry=reg,
-                           client=FakeClient([_resp("done")]), log=log)
-        received = next(e for e in log.events(result.run_id)
-                        if e["type"] == "input_received")
+        result = run_agent(spec, "go", registry=reg, client=FakeClient([_resp("done")]), log=log)
+        received = next(e for e in log.events(result.run_id) if e["type"] == "input_received")
     assert received["payload"]["content"] == "go a b"
 
 
@@ -394,8 +463,7 @@ def test_transport_error_ends_the_run_instead_of_escaping(tmp_path: Path) -> Non
     assert "503" in (result.error or "")
     assert row["status"] == "error"
     assert [e["type"] for e in events].count("run_finished") == 1
-    assert any(e["type"] == "error" and e["payload"]["stage"] == "model_request"
-               for e in events)
+    assert any(e["type"] == "error" and e["payload"]["stage"] == "model_request" for e in events)
 
 
 def test_the_loop_closes_a_log_it_created(tmp_path: Path, monkeypatch: Any) -> None:
@@ -410,8 +478,9 @@ def test_the_loop_closes_a_log_it_created(tmp_path: Path, monkeypatch: Any) -> N
 
     monkeypatch.setattr(loop_module, "EventLog", Counting)
     monkeypatch.setattr(loop_module.settings, "db_path", str(tmp_path / "owned.db"))
-    result = loop_module.run_agent(_spec(), "go", registry=_registry(),
-                                   client=FakeClient([_resp("done")]))
+    result = loop_module.run_agent(
+        _spec(), "go", registry=_registry(), client=FakeClient([_resp("done")])
+    )
     assert result.status == "ok"
     assert Counting.closes == 1
 
@@ -424,20 +493,35 @@ def test_streaming_calls_reach_the_callback_and_the_result(tmp_path: Path) -> No
 
         def stream(self, request: ModelRequest, on_error: Any = None) -> Any:
             yield ModelDelta(text="he")
-            yield ModelDelta(text="llo", finish_reason="stop",
-                             usage=Usage(input_tokens=1, output_tokens=2))
+            yield ModelDelta(
+                text="llo", finish_reason="stop", usage=Usage(input_tokens=1, output_tokens=2)
+            )
 
         def complete(self, request: ModelRequest) -> ModelResponse:  # pragma: no cover
             raise AssertionError("stream= should use the stream path")
 
     seen: list[ModelDelta] = []
     with EventLog(tmp_path / "r.db") as log:
-        result = run_agent(_spec(), "go", registry=_registry(), client=Streaming(),
-                           log=log, stream=seen.append)
+        result = run_agent(
+            _spec(), "go", registry=_registry(), client=Streaming(), log=log, stream=seen.append
+        )
     assert result.output == "hello"
     assert [d.text for d in seen] == ["he", "llo"]
     assert result.usage.input_tokens == 1
     assert result.usage.output_tokens == 2
+
+
+def test_unknown_side_effecting_tool_fails_fast() -> None:
+    """A typo here would silently disable the approval gate for that tool."""
+    spec = _spec(tools=["echo"], approval=ApprovalCfg(policy="cli", side_effecting_tools=["ecoh"]))
+    with pytest.raises(ManifestError, match=r"ecoh.*registered: echo"):
+        assemble(spec, registry=_registry(), client=FakeClient([]))
+
+
+def test_known_side_effecting_tool_is_marked_for_approval() -> None:
+    spec = _spec(tools=["echo"], approval=ApprovalCfg(policy="cli", side_effecting_tools=["echo"]))
+    agent = assemble(spec, registry=_registry(), client=FakeClient([]))
+    assert agent.tools[0].side_effecting is True
 
 
 def test_guardrail_wired_to_an_undeclared_hook_fails_fast() -> None:
