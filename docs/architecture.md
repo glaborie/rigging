@@ -308,7 +308,8 @@ Properties that stay deliberate:
   `messages` array (pseudonymised or redacted before it reaches the model,
   because the client keeps the user's raw text) and `X-Conversation-Id` keys the
   session; it returns the assistant's text only, and replaces the manifest's
-  `cli` policy with `AutoDenyApproval` because that UI has no approval channel.
+  `cli` or `deferred` policy with `AutoDenyApproval` because that UI has no
+  approval channel.
 - **No push infrastructure.** The SSE generator polls `run_events` every 300 ms
   by `seq`. A run that outlives `idle_seconds` closes the connection; the page
   does not auto-reconnect (it uses `fetch` + `ReadableStream` so it can send a
@@ -369,9 +370,9 @@ has no way to answer one.
 `X-Conversation-Id` is required and hashed into `lc_<sha256[:16]>`; that is the
 session key the sentinel vault needs (ADR-0027), so a placeholder from turn 1
 resolves on turn 2 and two conversations never share a map. The bridge replaces
-only the manifest's `cli` approval policy with `AutoDenyApproval` — there is no
-approval channel in the OpenAI protocol, so a side-effecting tool is denied and
-the loop records `approval_verdict`. `/v1/*` reuses the bearer token, the rate
+the manifest's `cli` and `deferred` approval policies with `AutoDenyApproval` —
+there is no approval channel in the OpenAI protocol, so a side-effecting tool is
+denied and the loop records `approval_verdict`. `/v1/*` reuses the bearer token, the rate
 limiter and the bind rules; it is not a second auth model.
 
 Streaming is live when the manifest has no `on_output` guardrail. With one, the
