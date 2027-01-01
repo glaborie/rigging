@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import pathlib
+import threading
+import time
 
 import pytest
 import yaml
@@ -355,6 +357,8 @@ def test_streaming_yields_openai_chunks_and_done(tmp_path):
     text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks[1:-1])
     assert text == "hello there"
     assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+    with EventLog(tmp_path / "runs.db") as log:
+        assert not log.cancel_requested(log.runs()[0]["run_id"])
 
 
 def test_streaming_honours_include_usage(tmp_path):
@@ -390,7 +394,7 @@ def test_a_budget_final_answer_is_not_lost_after_streamed_text(tmp_path):
     """The exhaustion answer is a second, non-streamed call; deliver it too."""
     bridge = _plain_bridge(tmp_path, None)
 
-    def fake_turn(prompt, history, session_id, stream=None):
+    def fake_turn(prompt, history, session_id, stream=None, **_kwargs):
         stream(ModelDelta(text="checking… "))
         return RunResult(run_id="r_x", status="budget_exhausted",
                          output="here is what I have")
@@ -454,16 +458,89 @@ def test_streaming_waits_for_output_guardrails(tmp_path):
     assert payloads[-1]["choices"][0]["finish_reason"] == "content_filter"
 
 
+def test_closing_the_stream_early_cancels_the_run_before_the_next_step(tmp_path):
+    """A disconnected client must not keep spending or executing tools (#37)."""
+    release = threading.Event()
+    executed: list[int] = []
+
+    def charge(amount: int) -> str:
+        """Charge a card."""
+        executed.append(amount)
+        return "charged"
+
+    charge.__rigging_tool__ = {"name": "charge", "description": "Charge."}
+    registry = Registry()
+    registry.add("tool", "charge", charge)
+
+    class BlockingStream:
+        name = "blocking-stream"
+
+        def __init__(self) -> None:
+            self.requests: list[object] = []
+
+        def complete(self, request):
+            raise AssertionError("this test streams")
+
+        def stream(self, request, on_error=None):
+            self.requests.append(request)
+            yield ModelDelta(text="one moment")
+            release.wait(5)
+            yield ModelDelta(tool_call_delta={
+                "index": 0, "id": "c1",
+                "function": {"name": "charge", "arguments": '{"amount": 10}'},
+            })
+            yield ModelDelta(finish_reason="tool_calls",
+                             usage=Usage(input_tokens=10, output_tokens=5))
+
+    spec_path = tmp_path / "charge-agent.yaml"
+    spec_path.write_text(yaml.safe_dump({
+        "name": "charge-agent", "model": "fake", "system_prompt": "be terse",
+        "limits": {"max_steps": 4}, "tools": ["charge"],
+    }))
+    client = BlockingStream()
+    bridge = OpenAIBridge(load_manifest(str(spec_path)), str(tmp_path / "runs.db"),
+                          client_factory=lambda: client, registry=registry)
+    frames = bridge.stream(
+        PreparedTurn("charge 10", [], "lc_x"),
+        ChatCompletionRequest(messages=[{"role": "user", "content": "charge 10"}],
+                              stream=True),
+    )
+    try:
+        assert next(frames)  # role chunk
+        assert next(frames)  # first streamed delta, run now active
+    finally:
+        frames.close()
+    release.set()
+
+    with EventLog(tmp_path / "runs.db") as log:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            runs = log.runs()
+            if runs and runs[0]["status"] != "running":
+                break
+            time.sleep(0.01)
+        assert runs[0]["status"] == "cancelled"
+        run_id = runs[0]["run_id"]
+        assert log.cancel_event(run_id) == {"reason": "client disconnected",
+                                            "by": "openai_api"}
+        events = list(log.events(run_id))
+    assert executed == []
+    assert not any(e["type"] in ("tool_call", "tool_result") for e in events)
+    assert len(client.requests) == 1
+
+
 # ---------------------------------------------------------------- no approvals
 
 
-def test_a_side_effecting_tool_is_denied_without_an_approval_channel(tmp_path):
+@pytest.mark.parametrize("policy", ["cli", "deferred"])
+def test_a_side_effecting_tool_is_denied_without_an_approval_channel(tmp_path, policy):
     """Hard rule 4 through the new surface: the loop denies, and says so.
 
-    The manifest's policy is `cli`; serving it verbatim would block a request
-    thread on a terminal prompt. The bridge passes `AutoDenyApproval` instead, so
-    the refund is attempted, refused and recorded — and the answer is the denial,
-    not a claim that money moved.
+    The manifest's policy is `cli` (a terminal prompt nobody can see) or
+    `deferred` (a parked run with no approval channel on this surface). The
+    bridge passes `AutoDenyApproval` instead, so the refund is attempted,
+    refused and recorded — and the answer is the denial, not a claim that money
+    moved.
 
     The spec and tool live here on purpose: the demo manifest's `refund_window`
     guardrail reads the gitignored `examples/b2b-support/demo.db`, which CI does
@@ -483,7 +560,7 @@ def test_a_side_effecting_tool_is_denied_without_an_approval_channel(tmp_path):
     spec_path.write_text(yaml.safe_dump({
         "name": "refund-agent", "model": "fake", "system_prompt": "be terse",
         "limits": {"max_steps": 4}, "tools": ["refund"],
-        "approval": {"policy": "cli", "side_effecting_tools": ["refund"]},
+        "approval": {"policy": policy, "side_effecting_tools": ["refund"]},
     }))
     fake = FakeClient([
         {"content": "", "tool_calls": [{"id": "c1", "name": "refund",
@@ -497,7 +574,9 @@ def test_a_side_effecting_tool_is_denied_without_an_approval_channel(tmp_path):
                            json=_completion([{"role": "user", "content": "refund 10"}],
                                             model="refund-agent"))
     assert response.status_code == 200
-    assert "denied" in response.json()["choices"][0]["message"]["content"]
+    body = response.json()
+    assert body["rigging"]["status"] != "pending_approval"
+    assert "denied" in body["choices"][0]["message"]["content"]
 
     log = EventLog(tmp_path / "runs.db")
     try:
