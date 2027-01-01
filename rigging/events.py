@@ -195,6 +195,43 @@ class EventLog:
             self.append(run_id, "run_started", {"model": model, "spec_hash": spec_hash})
         return run_id
 
+    def claim_run(self, *, session_id: str, spec_hash: str = "", model: str = "",
+                  run_id: str | None = None) -> str | None:
+        """Open a root run only if its session has no other running root run.
+
+        The check and insert share one `BEGIN IMMEDIATE` transaction, so two
+        concurrent turns of one session cannot both claim it; the second gets
+        `None`. Naming an existing id is idempotent, like `start_run`.
+        """
+        run_id = run_id or f"r_{uuid.uuid4().hex[:12]}"
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self._db.execute(
+                "SELECT 1 FROM runs WHERE run_id=?", (run_id,)
+            ).fetchone()
+            if existing is not None:
+                self._db.execute("ROLLBACK")
+                return run_id
+            busy = self._db.execute(
+                "SELECT 1 FROM runs WHERE session_id=? AND status='running'"
+                " AND parent_run_id IS NULL LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            if busy is not None:
+                self._db.execute("ROLLBACK")
+                return None
+            self._db.execute(
+                "INSERT INTO runs(run_id, session_id, started_at, status, spec_hash,"
+                " model, parent_run_id) VALUES (?,?,?,?,?,?,?)",
+                (run_id, session_id, time.time(), "running", spec_hash, model, None),
+            )
+            self._insert(run_id, "run_started", {"model": model, "spec_hash": spec_hash})
+            self._db.commit()
+        except Exception:
+            self._db.rollback()
+            raise
+        return run_id
+
     def append(self, run_id: str, type_: EventType | str, payload: dict[str, Any],
                *, span_id: str | None = None, parent_run_id: str | None = None) -> int:
         seq = self._insert(run_id, type_, payload, span_id=span_id,
@@ -308,7 +345,8 @@ class EventLog:
             elif ev["type"] == "tool_result":
                 p = ev["payload"]
                 out.append(Message(role="tool", name=p.get("name"),
-                                   tool_call_id=p.get("call_id"), content=p.get("content", "")))
+                                   tool_call_id=p.get("call_id"), content=p.get("content", ""),
+                                   is_error=p.get("is_error", False)))
         return out
 
     def session_messages(self, session_id: str) -> list[Message]:

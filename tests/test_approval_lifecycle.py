@@ -166,6 +166,41 @@ def test_resume_continues_the_transcript_instead_of_replaying_it(tmp_path: Path)
     assert sum(1 for m in history if m.role == "system") == 1
 
 
+def test_a_deferred_pii_argument_can_be_approved_and_resumed(tmp_path: Path) -> None:
+    """Regression #28: the digest is over the redacted arguments stored in the log."""
+    seen: list[dict[str, Any]] = []
+    reg = Registry()
+
+    def notify_customer(contact: str, message: str) -> str:
+        """Notify a customer."""
+        seen.append({"contact": contact, "message": message})
+        return "sent"
+
+    notify_customer.__rigging_tool__ = {  # type: ignore[attr-defined]
+        "name": "notify_customer", "description": "Notify.", "side_effecting": True,
+    }
+    reg.add("tool", "notify_customer", notify_customer)
+    client = FakeClient([
+        _resp(calls=[ToolCall(id="c1", name="notify_customer",
+                              arguments={"contact": "anna@example.com",
+                                         "message": "shipped"})]),
+        _resp("done"),
+    ])
+    spec = _spec(tools=["notify_customer"])
+    db = tmp_path / "r.db"
+    with EventLog(db) as log:
+        first = run_agent(spec, "notify", registry=reg, client=client, log=log)
+        assert first.status == "pending_approval"
+        second = resume_run(spec, first.run_id, approved=True, approver="alice",
+                            registry=reg, client=client, log=log)
+
+    assert second.status == "ok"
+    assert first.pending is not None
+    assert first.pending.arguments == {"contact": "[REDACTED]", "message": "shipped"}
+    assert seen == [{"contact": "[REDACTED]", "message": "shipped"}]
+    assert b"anna@example.com" not in db.read_bytes()
+
+
 def test_denying_resumes_with_a_denial_and_no_side_effect(tmp_path: Path) -> None:
     counts: dict[str, int] = {}
     client = FakeClient([_refund(), _resp("understood")])
@@ -237,6 +272,28 @@ def test_an_expired_approval_denies_even_when_approved(tmp_path: Path,
     assert second.status == "ok"
     assert verdict["approved"] is False
     assert verdict["note"].startswith("expired")
+
+
+def test_resuming_under_an_edited_manifest_is_refused(tmp_path: Path) -> None:
+    """The approval is bound to the manifest that will enforce it (issue #27)."""
+    counts: dict[str, int] = {}
+    client = FakeClient([_refund(), _resp("done")])
+    reg = _registry(counts)
+    spec = _spec()
+    spec.spec_hash = "abc123"               # what start_run recorded for the original
+    edited = _spec()
+    edited.spec_hash = "def456"
+    with EventLog(tmp_path / "r.db") as log:
+        first = run_agent(spec, "refund 10", registry=reg, client=client, log=log)
+        with pytest.raises(RiggingError, match="refusing to resume under a different manifest"):
+            resume_run(edited, first.run_id, approved=True, approver="alice",
+                       registry=reg, client=client, log=log)
+        assert log.get_run(first.run_id)["status"] == "pending_approval"  # type: ignore[index]
+        second = resume_run(spec, first.run_id, approved=True, approver="alice",
+                            registry=reg, client=client, log=log)
+
+    assert second.status == "ok"
+    assert counts["refund"] == 1
 
 
 def test_an_edited_request_cannot_turn_into_another_approval(tmp_path: Path) -> None:

@@ -45,9 +45,10 @@ opt-in, for exactly one agent.
   placeholder from one conversation inside another.
 - **No approvals: the loop denies.** The bridge replaces only the manifest's
   `cli` policy with `AutoDenyApproval`: its prompt would block the request thread
-  on a terminal nobody can see. `auto_deny` and `scripted` are deliberate
-  unattended choices and are left alone, the same rule the page follows
-  (ADR-0023). A side-effecting tool is attempted, refused by the loop, recorded
+  on a terminal nobody can see. `deferred` is replaced too: this surface has no
+  approval channel to resume a parked run, so it would return an empty answer.
+  `auto_deny` and `scripted` are deliberate unattended choices and are left
+  alone, the same rule the page follows (ADR-0023). A side-effecting tool is attempted, refused by the loop, recorded
   as `approval_verdict {approved: false}`, and the answer says so.
 - **The manifest owns the system prompt.** Client-sent `system` messages are
   dropped, so a UI's persona cannot displace the guardrail instructions, and a
