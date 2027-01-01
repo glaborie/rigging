@@ -11,9 +11,9 @@ from typing import ClassVar
 
 import yaml
 
-from rigging.approvals import ScriptedApproval
+from rigging.approvals import ApprovalPending, ScriptedApproval
 from rigging.events import EventLog
-from rigging.loop import run_agent
+from rigging.loop import resume_run, run_agent
 from rigging.manifest import load_manifest
 from rigging.protocols import Allow, Deny
 from rigging.registry import Registry
@@ -178,6 +178,73 @@ def test_auto_deny_blocks_only_the_consequential_call(tmp_path):
                for e in log.events(result.run_id) if e["type"] == "tool_result"}
     assert results["refund"]["denied"] is True
     assert results["slow_a"]["is_error"] is False
+
+
+def test_resume_runs_a_prepared_sibling_once_without_re_asking(tmp_path):
+    """A parallel batch suspended mid-prepare must not prepare siblings twice."""
+    counts = {"echo": 0, "refund": 0, "notify": 0}
+    reg = Registry()
+
+    def echo(text: str) -> str:
+        """Echo text."""
+        counts["echo"] += 1
+        return text
+
+    def refund(amount: int) -> str:
+        """Refund money."""
+        counts["refund"] += 1
+        return f"refunded {amount}"
+
+    def notify(message: str) -> str:
+        """Notify a customer."""
+        counts["notify"] += 1
+        return f"sent {message}"
+
+    for fn, name, side in ((echo, "echo", False), (refund, "refund", True),
+                           (notify, "notify", True)):
+        fn.__rigging_tool__ = {"name": name, "description": fn.__doc__,
+                               "side_effecting": side}
+        reg.add("tool", name, fn)
+
+    def approve(call: ToolCall) -> bool:
+        if call.name == "refund":
+            return True
+        raise ApprovalPending(call, call.name, "needs a human")
+
+    calls = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "e", "name": "echo", "arguments": {"text": "hi"}},
+            {"id": "r", "name": "refund", "arguments": {"amount": 10}},
+            {"id": "n", "name": "notify", "arguments": {"message": "done"}},
+        ]},
+        {"role": "assistant", "content": "done"},
+    ]
+    spec = _spec(tmp_path, tools=["echo", "refund", "notify"], parallel_tools=True,
+                 approval={"policy": "deferred"})
+    log = EventLog(tmp_path / "resume.db")
+    client = FakeClient(calls)
+    first = run_agent(spec, "go", log=log, client=client, registry=reg,
+                      approval=ScriptedApproval(approve))
+
+    assert first.status == "pending_approval"
+    assert counts == {"echo": 0, "refund": 0, "notify": 0}
+
+    second = resume_run(spec, first.run_id, approved=True, approver="alice",
+                        registry=reg, client=client, log=log)
+    events = list(log.events(first.run_id))
+
+    assert second.status == "ok"
+    assert counts == {"echo": 1, "refund": 1, "notify": 1}
+    assert sorted(e["payload"]["id"] for e in events if e["type"] == "tool_call") == \
+        ["e", "n", "r"]
+    for name in ("refund", "notify"):
+        assert sum(1 for e in events if e["type"] == "approval_requested"
+                   and e["payload"]["tool"] == name) == 1
+        assert sum(1 for e in events if e["type"] == "approval_verdict"
+                   and e["payload"]["tool"] == name) == 1
+    results = [e["payload"] for e in events if e["type"] == "tool_result"]
+    assert sorted(r["call_id"] for r in results) == ["e", "n", "r"]
+    assert all(not r["is_error"] for r in results)
 
 
 def test_a_raising_tool_becomes_an_error_result(tmp_path):

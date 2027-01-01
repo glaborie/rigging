@@ -1524,50 +1524,71 @@ def _last_model_calls(log: EventLog, run_id: str) -> list[ToolCall]:
     return calls
 
 
-def _resume_calls(
-    pending: dict[str, Any],
-    agent: Assembled,
-    log: EventLog,
-    run_id: str,
-    ctx: RunContext,
-    *,
-    approved: bool,
-    note: str,
-) -> list[Message]:
+def _logged_approvals(log: EventLog, run_id: str) -> dict[str, tuple[bool, str]]:
+    """Blocking approval decisions already in the log, keyed by call id.
+
+    Preparation writes events serially, so the last `tool_call` before an
+    `approval_verdict` names the call it decided. Verdicts from `resume_run`
+    carry an `approval_id` and belong to the pending call, not to a sibling.
+    """
+    last_response = 0
+    for ev in log.events(run_id, type_="model_response"):
+        if not ev["payload"].get("final_answer"):
+            last_response = ev["seq"]
+    out: dict[str, tuple[bool, str]] = {}
+    current: str | None = None
+    for ev in log.events(run_id):
+        if ev["seq"] <= last_response:
+            continue
+        payload = ev["payload"]
+        if ev["type"] == "tool_call":
+            current = payload.get("id")
+        elif (ev["type"] == "approval_verdict" and not payload.get("approval_id")
+              and current is not None):
+            out[str(current)] = (bool(payload.get("approved")),
+                                 str(payload.get("note") or ""))
+    return out
+
+
+def _resume_calls(pending: dict[str, Any], agent: Assembled, log: EventLog, run_id: str,
+                  ctx: RunContext, *, approved: bool, note: str) -> list[Message]:
     """Finish the interrupted batch: the approved call, then any sibling call.
 
     Calls that already produced a `tool_result` are skipped, which is the whole
-    of "prior tools are not re-executed": the log decides, not the caller.
+    of "prior tools are not re-executed": the log decides, not the caller. A
+    sibling prepared before the suspension has a `tool_call` but no
+    `tool_result`; it runs from that prepared state instead of being prepared a
+    second time (ADR-0029).
     """
     tools = agent.tool_map()
     answered = {ev["payload"].get("call_id") for ev in log.events(run_id, type_="tool_result")}
+    prepared = {ev["payload"].get("id") for ev in log.events(run_id, type_="tool_call")}
+    approvals = _logged_approvals(log, run_id)
     out: list[Message] = []
     for call in _last_model_calls(log, run_id):
         if call.id in answered:
             continue
         if call.id == pending.get("call_id"):
-            out.append(
-                _execute_resumed_call(
-                    call, tools, agent, log, run_id, ctx, approved=approved, note=note
-                )
-            )
+            out.append(_execute_resumed_call(call, tools, agent, log, run_id, ctx,
+                                             approved=approved, note=note))
+        elif call.id in prepared:
+            tool = tools.get(call.name)
+            if getattr(tool, "side_effecting", False):
+                prior_approved, prior_note = approvals.get(
+                    call.id, (False, "no recorded approval"))
+            else:
+                prior_approved, prior_note = True, ""
+            out.append(_execute_resumed_call(call, tools, agent, log, run_id, ctx,
+                                             approved=prior_approved, note=prior_note))
         else:
             out.append(_execute_call(call, tools, agent, log, run_id, ctx))
     return out
 
 
-def _execute_resumed_call(
-    call: ToolCall,
-    tools: dict[str, Any],
-    agent: Assembled,
-    log: EventLog,
-    run_id: str,
-    ctx: RunContext,
-    *,
-    approved: bool,
-    note: str,
-) -> Message:
-    """Run the call the approval was for, without preparing it a second time.
+def _execute_resumed_call(call: ToolCall, tools: dict[str, Any], agent: Assembled,
+                          log: EventLog, run_id: str, ctx: RunContext, *,
+                          approved: bool, note: str) -> Message:
+    """Run a call whose preparation is already in the log, without re-preparing.
 
     `on_tool_call` runs again on purpose: the post-transform arguments are not in
     the log (ADR-0025), so this is how resume recovers what the loop was about to
