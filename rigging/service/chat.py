@@ -143,8 +143,7 @@ class ChatRunner:
 
         log = EventLog(self.db)
         try:
-            match = next((row for row in log.approvals(limit=200)
-                          if row.get("approval_id") == approval_id), None)
+            match = log.find_approval(approval_id)
             if match is None:
                 raise LookupError(approval_id)
             return resume_run(self.spec, str(match["run_id"]), approved=approved,
