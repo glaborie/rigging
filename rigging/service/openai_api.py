@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import queue
 import threading
 import time
@@ -56,6 +57,8 @@ MAX_MESSAGE_CHARS = 32_000
 #: large model call that the manifest's token budget only sees after the fact.
 MAX_MESSAGES = 200
 MAX_CONVERSATION_CHARS = 200_000
+
+logger = logging.getLogger(__name__)
 
 #: A LibreChat conversation id is the client's key, not ours: hash it so a header
 #: can never collide with a harness session id or travel into the log verbatim.
@@ -269,6 +272,7 @@ class OpenAIBridge:
                 events.put(("done", self._turn(turn.prompt, turn.history,
                                                turn.session_id, emit)))
             except Exception as exc:  # handed to the stream, not raised here
+                logger.exception("openai stream turn failed")
                 events.put(("error", exc))
 
         threading.Thread(target=work, name="rigging-openai-stream", daemon=True).start()
@@ -288,7 +292,7 @@ class OpenAIBridge:
             if kind == "error":
                 # A frame, not a broken connection: the UI shows the reason and
                 # the client is not left waiting for a `[DONE]` that never comes.
-                yield _error_frame(value)
+                yield _error_frame()
                 yield "data: [DONE]\n\n"
                 return
             result: RunResult = value
@@ -320,8 +324,9 @@ class OpenAIBridge:
                      {"role": "assistant", "content": ""}, None)
         try:
             result = self._turn(turn.prompt, turn.history, turn.session_id)
-        except Exception as exc:  # a frame, not a broken connection
-            yield _error_frame(exc)
+        except Exception:  # a frame, not a broken connection
+            logger.exception("openai buffered stream turn failed")
+            yield _error_frame()
             yield "data: [DONE]\n\n"
             return
         for piece in _pieces(_content(result)):
@@ -516,6 +521,7 @@ def _usage_chunk(completion_id: str, created: int, model: str,
     return f"data: {json.dumps(body)}\n\n"
 
 
-def _error_frame(exc: Exception) -> str:
-    body = {"error": {"message": str(exc), "type": type(exc).__name__, "code": 500}}
+def _error_frame() -> str:
+    body = {"error": {"message": PUBLIC_MESSAGES["run_failed"],
+                      "type": "run_failed", "code": 500}}
     return f"data: {json.dumps(body)}\n\n"
